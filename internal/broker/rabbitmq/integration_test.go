@@ -1,0 +1,101 @@
+package rabbitmq
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/joho/godotenv"
+	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
+	"github.com/chaugiakhang193/go-mini-feed/internal/config"
+)
+
+// requireBroker skips the test unless RABBITMQ_INTEGRATION=1 and returns the
+// settings of the local stack from .env and configs/config.yaml.
+func requireBroker(t *testing.T) Config {
+	t.Helper()
+	if os.Getenv("RABBITMQ_INTEGRATION") != "1" {
+		t.Skip("set RABBITMQ_INTEGRATION=1 and start the stack (make up) to run this test")
+	}
+	// A missing .env is fine when the variables are already in the environment.
+	_ = godotenv.Load("../../../.env")
+	env, err := config.LoadEnv()
+	require.NoError(t, err)
+	app, err := config.LoadApp("../../../configs/config.yaml")
+	require.NoError(t, err)
+	return Config{
+		Host:     env.RabbitMQHost,
+		Port:     env.RabbitMQPort,
+		User:     env.RabbitMQUser,
+		Password: env.RabbitMQPassword,
+		VHost:    app.RabbitMQ.VHost,
+		Name:     "feed-gateway-test",
+	}
+}
+
+// openQueue opens its own connection, declares a durable queue bound to
+// exchange with "#" and empties it. The queue is deleted when the test ends.
+func openQueue(t *testing.T, cfg Config, exchange, queue string) *amqp.Channel {
+	t.Helper()
+	uri, err := buildURL(cfg)
+	require.NoError(t, err)
+	conn, err := amqp.Dial(uri)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+
+	_, err = ch.QueueDeclare(queue, true, false, false, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, ch.QueueBind(queue, "#", exchange, false, nil))
+	_, err = ch.QueuePurge(queue, false)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// Cleanups run last to first, so the connection is still open here.
+		ch.QueueDelete(queue, false, false, false)
+		ch.ExchangeDelete(exchange, false, false)
+	})
+	return ch
+}
+
+// waitForDepth waits until queue holds want messages. A publish without
+// confirms can return before the broker has queued the message.
+func waitForDepth(t *testing.T, ch *amqp.Channel, queue string, want int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)
+		return err == nil && q.Messages >= want
+	}, 5*time.Second, 10*time.Millisecond, "queue %s did not reach %d messages", queue, want)
+}
+
+func TestIntegrationPublishKeepsTheBytes(t *testing.T) {
+	cfg := requireBroker(t)
+	ctx := context.Background()
+	client, err := Dial(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.NoError(t, client.DeclareExchange(ctx, "it_raw"))
+	ch := openQueue(t, cfg, "it_raw", "it_raw_q")
+
+	bodies := [][]byte{
+		[]byte("8=FIX.4.4\x019=5\x0135=0\x0110=000\x01"),
+		[]byte("line one\nline two\x01\n"),
+		{0x00, 0x01, 0x0a, 0xff, 0x0d, 0x0a},
+	}
+	for _, body := range bodies {
+		require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_raw", RoutingKey: "all", Body: body}))
+	}
+	waitForDepth(t, ch, "it_raw_q", len(bodies))
+
+	for i, want := range bodies {
+		msg, ok, err := ch.Get("it_raw_q", true)
+		require.NoError(t, err)
+		require.True(t, ok, "message %d is missing", i)
+		assert.Equal(t, want, msg.Body, "message %d", i)
+	}
+}

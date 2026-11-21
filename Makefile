@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f deployments/docker-compose.yml
 
-.PHONY: help up down ps logs smoke config gateway sim fmt vet test race
+.PHONY: help up down ps logs smoke config gateway sim fmt vet test race itest
 
 help: ## List available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-8s %s\n", $$1, $$2}'
@@ -43,3 +43,6 @@ test: ## Run unit tests
 
 race: ## Run unit tests with the race detector (never cached)
 	go test -race -count=1 ./...
+
+itest: ## Run the RabbitMQ integration tests (needs make up)
+	RABBITMQ_INTEGRATION=1 go test -race -count=1 -run Integration ./internal/broker/...
