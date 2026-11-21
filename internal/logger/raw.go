@@ -24,8 +24,8 @@ var _ multicast.Recorder = (*Raw)(nil)
 
 // ErrWrite is returned by Close when an operation on at least one raw file
 // failed. The operation is opening, writing, flushing or closing. The error
-// does not say how many packets were lost. Each failing file is logged once as
-// op=raw_log_write_failed with the cause.
+// gives the number of failed files. It does not say how many packets were lost.
+// Each failing file is logged once as op=raw_log_write_failed with the cause.
 var ErrWrite = errors.New("raw log write failed")
 
 // Raw writes packets to <dir>/<YYYY-MM-DD>/<market>/<group>.raw, one line per
@@ -94,9 +94,9 @@ func (r *Raw) Dropped() uint64 {
 }
 
 // Close writes every queued packet, flushes and closes the files. It returns
-// ErrWrite with the number of failed files when any file lost packets, and nil
-// otherwise. The cause of each failure was logged when it happened. Close must
-// be called once, after every goroutine that calls Record has returned.
+// ErrWrite when an operation on any file failed, and nil otherwise. The cause
+// of each failure was logged when it happened. Close must be called once, after
+// every goroutine that calls Record has returned.
 func (r *Raw) Close() error {
 	close(r.queue)
 	<-r.done

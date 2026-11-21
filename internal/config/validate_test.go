@@ -123,6 +123,46 @@ func TestMulticastValidate(t *testing.T) {
 			wantErr: []string{"at least one group is required"},
 		},
 		{
+			name:   "group name with an underscore is valid",
+			market: "demo",
+			groups: func() []Group { g := validGroup(); g.Name = "security_definition"; return []Group{g} },
+		},
+		{
+			name:    "group name with a space is rejected",
+			market:  "demo",
+			groups:  func() []Group { g := validGroup(); g.Name = "price op"; return []Group{g} },
+			wantErr: []string{`groups[0].name "price op" must match ^[a-z][a-z0-9_]*$`},
+		},
+		{
+			name:    "group name with an equals sign is rejected",
+			market:  "demo",
+			groups:  func() []Group { g := validGroup(); g.Name = "a=b"; return []Group{g} },
+			wantErr: []string{`groups[0].name "a=b" must match`},
+		},
+		{
+			name:    "group name that climbs out of the log directory is rejected",
+			market:  "demo",
+			groups:  func() []Group { g := validGroup(); g.Name = "../x"; return []Group{g} },
+			wantErr: []string{`groups[0].name "../x" must match`},
+		},
+		{
+			name:    "group name with an upper-case letter is rejected",
+			market:  "demo",
+			groups:  func() []Group { g := validGroup(); g.Name = "Price"; return []Group{g} },
+			wantErr: []string{`groups[0].name "Price" must match`},
+		},
+		{
+			name:   "a badly named group still counts toward duplicates",
+			market: "demo",
+			groups: func() []Group {
+				a, b := validGroup(), validGroup()
+				a.Name, b.Name = "Price", "Price"
+				b.Port = 46099
+				return []Group{a, b}
+			},
+			wantErr: []string{`groups[0].name "Price" must match`, `groups[1].name "Price" duplicates groups[0]`},
+		},
+		{
 			name:    "market name from a badly named file",
 			market:  "Demo-Market",
 			groups:  func() []Group { return []Group{validGroup()} },

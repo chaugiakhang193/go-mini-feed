@@ -7,7 +7,9 @@ import (
 	"regexp"
 )
 
-var marketPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+// namePattern is the form of a market or a group name. Both become part of
+// file paths and log keys.
+var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // Validate reports every problem at once (errors.Join) rather than stopping
 // at the first one, so a broken file can be fixed in a single pass.
@@ -65,14 +67,15 @@ func (a *App) Validate() error {
 	return errors.Join(errs...)
 }
 
-// Validate checks the market name and every group: the address must be an
-// IPv4 multicast address (224.0.0.0/4), and names and address:port pairs
-// must be unique so two listeners never read the same stream.
+// Validate checks the market name and every group. A group name must match
+// namePattern. The address must be an IPv4 multicast address (224.0.0.0/4).
+// Names and address:port pairs must be unique so two listeners never read the
+// same stream.
 func (m *Multicast) Validate() error {
 	var errs []error
 
-	if !marketPattern.MatchString(m.Market) {
-		errs = append(errs, fmt.Errorf("market %q (from the file name) must match %s", m.Market, marketPattern))
+	if !namePattern.MatchString(m.Market) {
+		errs = append(errs, fmt.Errorf("market %q (from the file name) must match %s", m.Market, namePattern))
 	}
 	if len(m.Groups) == 0 {
 		errs = append(errs, errors.New("at least one group is required"))
@@ -85,10 +88,15 @@ func (m *Multicast) Validate() error {
 
 		if g.Name == "" {
 			errs = append(errs, fmt.Errorf("%s is required", field("name")))
-		} else if j, dup := names[g.Name]; dup {
-			errs = append(errs, fmt.Errorf("%s %q duplicates groups[%d]", field("name"), g.Name, j))
 		} else {
-			names[g.Name] = i
+			if !namePattern.MatchString(g.Name) {
+				errs = append(errs, fmt.Errorf("%s %q must match %s", field("name"), g.Name, namePattern))
+			}
+			if j, dup := names[g.Name]; dup {
+				errs = append(errs, fmt.Errorf("%s %q duplicates groups[%d]", field("name"), g.Name, j))
+			} else {
+				names[g.Name] = i
+			}
 		}
 
 		addr, err := netip.ParseAddr(g.Address)
