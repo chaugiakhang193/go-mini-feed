@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/url"
 	"slices"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -16,6 +18,14 @@ import (
 )
 
 var _ broker.Broker = (*Client)(nil)
+
+// The wait before the first reconnection attempt of an outage is minBackoff.
+// It doubles after every failed attempt up to maxBackoff. A broker that is
+// down is tried every few seconds.
+const (
+	minBackoff = 200 * time.Millisecond
+	maxBackoff = 5 * time.Second
+)
 
 // Config says where and how to connect.
 type Config struct {
@@ -48,14 +58,16 @@ type session struct {
 // A Client is not safe for concurrent use. The gateway has one publisher.
 type Client struct {
 	dial      func(ctx context.Context) (*session, error)
+	wait      func(ctx context.Context, d time.Duration) error
 	sess      *session
 	exchanges []string
+	closed    bool
 }
 
 // Dial connects once. A broker that is down is an error here, and Dial does
 // not retry. The error names the host, port and vhost and never contains the
-// password. The AMQP library takes no context, so ctx is checked before the
-// connection attempt, which is bounded by the library's 30 s timeout.
+// password. The AMQP library takes no context. Dial checks ctx before the
+// connection attempt. The attempt is bounded by the library's 30 s timeout.
 func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	return dialWith(ctx, cfg, nil)
 }
@@ -67,9 +79,12 @@ func dialWith(ctx context.Context, cfg Config, netDial func(network, addr string
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{dial: func(ctx context.Context) (*session, error) {
-		return connect(ctx, cfg, uri, netDial)
-	}}
+	c := &Client{
+		dial: func(ctx context.Context) (*session, error) {
+			return connect(ctx, cfg, uri, netDial)
+		},
+		wait: sleep,
+	}
 	sess, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
@@ -110,7 +125,7 @@ func (cfg Config) amqpConfig(netDial func(network, addr string) (net.Conn, error
 // buildURL returns the AMQP URL for cfg.
 //
 // The leading slash belongs to the vhost name and has to be escaped.
-// "amqp://host/lab" is vhost "lab"; "amqp://host/%2Flab" is vhost "/lab".
+// "amqp://host/lab" is vhost "lab". "amqp://host/%2Flab" is vhost "/lab".
 //
 // A parse error from net/url quotes the whole URL, password included.
 // buildURL parses the URL first and reports a bad one by host and port only.
@@ -132,7 +147,7 @@ func (c *Client) DeclareExchange(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := sess.ch.ExchangeDeclare(name, "topic", true, false, false, false, nil); err != nil {
+	if err := declareTopic(sess.ch, name); err != nil {
 		return err
 	}
 	if !slices.Contains(c.exchanges, name) {
@@ -141,19 +156,104 @@ func (c *Client) DeclareExchange(ctx context.Context, name string) error {
 	return nil
 }
 
-// Publish sends e.Body unchanged, as a transient message with no content type
-// and without the mandatory or immediate flags.
-func (c *Client) Publish(ctx context.Context, e broker.Envelope) error {
-	sess, err := c.current()
-	if err != nil {
-		return err
-	}
-	return sess.ch.PublishWithContext(ctx, e.Exchange, e.RoutingKey, false, false, amqp.Publishing{Body: e.Body})
+// declareTopic declares a durable topic exchange on ch.
+func declareTopic(ch channel, name string) error {
+	return ch.ExchangeDeclare(name, "topic", true, false, false, false, nil)
 }
 
-// Close closes the connection. A connection the broker or the network already
+// Publish sends e.Body unchanged, as a transient message with no content type
+// and without the mandatory or immediate flags.
+//
+// A publish error while ctx is alive ends the session. A channel can close
+// while its connection stays open, and Publish treats every error the same
+// way. It closes the connection, connects again, declares the exchanges again
+// and sends the same envelope. It repeats this until the message is sent or
+// ctx ends. A broker that stays down blocks Publish.
+func (c *Client) Publish(ctx context.Context, e broker.Envelope) error {
+	if c.closed {
+		return amqp.ErrClosed
+	}
+	for {
+		if c.sess != nil {
+			err := c.sess.ch.PublishWithContext(ctx, e.Exchange, e.RoutingKey, false, false, amqp.Publishing{Body: e.Body})
+			if err == nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("WARN op=publish_failed exchange=%s err=%v", e.Exchange, err)
+			c.dropSession()
+		}
+		if err := c.reconnect(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// dropSession closes the connection of the failed session. Its close error
+// adds nothing to the publish error that led here.
+func (c *Client) dropSession() {
+	c.sess.conn.Close()
+	c.sess = nil
+}
+
+// reconnect waits, opens a new session and repeats with a longer wait until
+// one opens or ctx ends. The wait starts at minBackoff for every outage. The
+// log line of the success counts the failed attempts. They are not logged one
+// by one.
+func (c *Client) reconnect(ctx context.Context) error {
+	started := time.Now()
+	backoff := minBackoff
+	for attempts := 1; ; attempts++ {
+		if err := c.wait(ctx, backoff); err != nil {
+			return err
+		}
+		sess, err := c.open(ctx)
+		if err == nil {
+			c.sess = sess
+			log.Printf("op=broker_reconnected attempts=%d outage_ms=%d", attempts, time.Since(started).Milliseconds())
+			return nil
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+// open dials and declares every remembered exchange on the new session, in
+// the order they were first declared. A session that cannot declare them is
+// closed and reported as failed.
+func (c *Client) open(ctx context.Context) (*session, error) {
+	sess, err := c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range c.exchanges {
+		if err := declareTopic(sess.ch, name); err != nil {
+			sess.conn.Close()
+			return nil, err
+		}
+	}
+	return sess, nil
+}
+
+// sleep waits for d or until ctx ends, and returns the context error in that
+// case.
+func sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close closes the connection and ends reconnection. Publish returns
+// amqp.ErrClosed afterwards. A connection the broker or the network already
 // closed counts as closed. Calling Close again does nothing.
 func (c *Client) Close() error {
+	c.closed = true
 	if c.sess == nil {
 		return nil
 	}
@@ -165,7 +265,7 @@ func (c *Client) Close() error {
 	return err
 }
 
-// current returns the open session, or amqp.ErrClosed after Close.
+// current returns the open session, or amqp.ErrClosed when there is none.
 func (c *Client) current() (*session, error) {
 	if c.sess == nil {
 		return nil, amqp.ErrClosed

@@ -1,13 +1,13 @@
 // Package broker is the part of a message broker that the feed binaries use.
-// They need three things from it: declare an exchange, publish to it and
-// close. The gateway does not know whether the implementation behind
+// They need only three operations from it. They declare an exchange, publish
+// to it and close. The gateway does not know whether the implementation behind
 // Broker is a single RabbitMQ connection or a wrapper over several brokers.
 package broker
 
 import "context"
 
 // Envelope is one message with the address it is published to. The names
-// follow AMQP: the exchange receives the message and the routing key decides
+// follow AMQP. The exchange receives the message. The routing key decides
 // which bound queues get a copy.
 type Envelope struct {
 	Exchange   string

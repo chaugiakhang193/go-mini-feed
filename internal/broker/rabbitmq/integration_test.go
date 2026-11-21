@@ -2,6 +2,7 @@ package rabbitmq
 
 import (
 	"context"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func openQueue(t *testing.T, cfg Config, exchange, queue string) *amqp.Channel {
 	_, err = ch.QueuePurge(queue, false)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		// Cleanups run last to first, so the connection is still open here.
+		// Cleanups run last to first. The connection is still open here.
 		ch.QueueDelete(queue, false, false, false)
 		ch.ExchangeDelete(exchange, false, false)
 	})
@@ -97,5 +98,41 @@ func TestIntegrationPublishKeepsTheBytes(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok, "message %d is missing", i)
 		assert.Equal(t, want, msg.Body, "message %d", i)
+	}
+}
+
+func TestIntegrationPublishSurvivesADroppedConnection(t *testing.T) {
+	cfg := requireBroker(t)
+	ctx := context.Background()
+	// netDial keeps every TCP connection so the test can cut one from outside.
+	var conns []net.Conn
+	netDial := func(network, addr string) (net.Conn, error) {
+		conn, err := amqp.DefaultDial(5*time.Second)(network, addr)
+		if err == nil {
+			conns = append(conns, conn)
+		}
+		return conn, err
+	}
+	client, err := dialWith(ctx, cfg, netDial)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.NoError(t, client.DeclareExchange(ctx, "it_reconnect"))
+	ch := openQueue(t, cfg, "it_reconnect", "it_reconnect_q")
+
+	require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_reconnect", RoutingKey: "all", Body: []byte("m1")}))
+	require.Len(t, conns, 1)
+	require.NoError(t, conns[0].Close())
+	start := time.Now()
+	err = client.Publish(ctx, broker.Envelope{Exchange: "it_reconnect", RoutingKey: "all", Body: []byte("m2")})
+
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.Len(t, conns, 2, "one connection before the cut and one after")
+	waitForDepth(t, ch, "it_reconnect_q", 2)
+	for _, want := range []string{"m1", "m2"} {
+		msg, ok, err := ch.Get("it_reconnect_q", true)
+		require.NoError(t, err)
+		require.True(t, ok, "message %s is missing", want)
+		assert.Equal(t, want, string(msg.Body))
 	}
 }

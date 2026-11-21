@@ -1,10 +1,15 @@
 package rabbitmq
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
@@ -107,15 +112,6 @@ func TestPublishSendsTheBodyUnchanged(t *testing.T) {
 	assert.Empty(t, got.msg.ContentType)
 }
 
-func TestPublishReturnsThePublishError(t *testing.T) {
-	boom := errors.New("write failed")
-	c := clientOn(&fakeChannel{publishErr: boom}, &fakeConn{})
-
-	err := c.Publish(context.Background(), broker.Envelope{Exchange: "x", RoutingKey: "k", Body: []byte("b")})
-
-	assert.ErrorIs(t, err, boom)
-}
-
 func TestCloseTreatsAClosedConnectionAsClosed(t *testing.T) {
 	assert.NoError(t, clientOn(&fakeChannel{}, &fakeConn{err: amqp.ErrClosed}).Close())
 
@@ -190,4 +186,241 @@ func TestDialStopsWhenTheContextHasEnded(t *testing.T) {
 
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.False(t, dialed)
+}
+
+// fakeDialer hands out the sessions and errors of a script, one per call.
+type fakeDialer struct {
+	script []dialStep
+	calls  int
+}
+
+type dialStep struct {
+	sess *session
+	err  error
+}
+
+func (d *fakeDialer) dial(context.Context) (*session, error) {
+	if d.calls >= len(d.script) {
+		d.calls++
+		return nil, errors.New("dial script is used up")
+	}
+	step := d.script[d.calls]
+	d.calls++
+	return step.sess, step.err
+}
+
+// fakeWait records the waits and never sleeps. It returns context.Canceled
+// from the cancelAt-th wait on, and always after 50 waits so that a broken
+// loop ends the test.
+type fakeWait struct {
+	waits    []time.Duration
+	cancelAt int
+}
+
+func (w *fakeWait) wait(_ context.Context, d time.Duration) error {
+	w.waits = append(w.waits, d)
+	if len(w.waits) > 50 || (w.cancelAt > 0 && len(w.waits) >= w.cancelAt) {
+		return context.Canceled
+	}
+	return nil
+}
+
+// fakeSession is a session together with the fakes behind it.
+type fakeSession struct {
+	*session
+	ch   *fakeChannel
+	conn *fakeConn
+}
+
+func newSession() fakeSession {
+	ch, conn := &fakeChannel{}, &fakeConn{}
+	return fakeSession{session: &session{conn: conn, ch: ch}, ch: ch, conn: conn}
+}
+
+// clientWith returns a client that already holds first and reconnects through
+// d and w.
+func clientWith(first fakeSession, d *fakeDialer, w *fakeWait) *Client {
+	return &Client{dial: d.dial, wait: w.wait, sess: first.session}
+}
+
+var testEnvelope = broker.Envelope{Exchange: "a", RoutingKey: "k", Body: []byte("m1")}
+
+func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+
+func TestPublishReconnectsAndResends(t *testing.T) {
+	first, second := newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	d := &fakeDialer{script: []dialStep{{sess: second.session}}}
+	w := &fakeWait{}
+	c := clientWith(first, d, w)
+	// Declared as b then a. The order on the new session must not be the sorted one.
+	require.NoError(t, c.DeclareExchange(context.Background(), "b"))
+	require.NoError(t, c.DeclareExchange(context.Background(), "a"))
+
+	err := c.Publish(context.Background(), testEnvelope)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, first.conn.closes, "the old connection is closed")
+	assert.Equal(t, []time.Duration{ms(200)}, w.waits)
+	require.Len(t, second.ch.publishes, 1, "the same envelope is sent on the new session")
+	assert.Equal(t, publishCall{exchange: "a", key: "k", msg: amqp.Publishing{Body: []byte("m1")}}, second.ch.publishes[0])
+	require.Len(t, second.ch.declares, 2)
+	assert.Equal(t, "b", second.ch.declares[0].name)
+	assert.Equal(t, "a", second.ch.declares[1].name)
+	assert.Equal(t, 0, second.conn.closes)
+}
+
+func TestPublishReconnectsAfterAnyPublishError(t *testing.T) {
+	first, second := newSession(), newSession()
+	first.ch.publishErr = errors.New("channel closed by the broker")
+	d := &fakeDialer{script: []dialStep{{sess: second.session}}}
+	c := clientWith(first, d, &fakeWait{})
+
+	require.NoError(t, c.Publish(context.Background(), testEnvelope))
+
+	assert.Len(t, second.ch.publishes, 1)
+}
+
+func TestBackoffDoublesUpToTheCap(t *testing.T) {
+	first, second := newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	refused := dialStep{err: errors.New("connection refused")}
+	d := &fakeDialer{script: []dialStep{refused, refused, refused, refused, refused, refused, refused, {sess: second.session}}}
+	w := &fakeWait{}
+	c := clientWith(first, d, w)
+
+	require.NoError(t, c.Publish(context.Background(), testEnvelope))
+
+	want := []time.Duration{ms(200), ms(400), ms(800), ms(1600), ms(3200), ms(5000), ms(5000), ms(5000)}
+	assert.Equal(t, want, w.waits)
+	assert.Equal(t, 8, d.calls)
+}
+
+func TestBackoffStartsOverForTheNextOutage(t *testing.T) {
+	first, second, third := newSession(), newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	refused := dialStep{err: errors.New("connection refused")}
+	d := &fakeDialer{script: []dialStep{refused, {sess: second.session}, refused, {sess: third.session}}}
+	w := &fakeWait{}
+	c := clientWith(first, d, w)
+
+	require.NoError(t, c.Publish(context.Background(), testEnvelope))
+	second.ch.publishErr = amqp.ErrClosed
+	require.NoError(t, c.Publish(context.Background(), testEnvelope))
+
+	assert.Equal(t, []time.Duration{ms(200), ms(400), ms(200), ms(400)}, w.waits)
+	assert.Len(t, third.ch.publishes, 1)
+}
+
+func TestRedeclareFailureClosesTheNewConnection(t *testing.T) {
+	first, broken, good := newSession(), newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	broken.ch.declareErr = errors.New("declare refused")
+	d := &fakeDialer{script: []dialStep{{sess: broken.session}, {sess: good.session}}}
+	c := clientWith(first, d, &fakeWait{})
+	require.NoError(t, c.DeclareExchange(context.Background(), "a"))
+
+	require.NoError(t, c.Publish(context.Background(), testEnvelope))
+
+	assert.Equal(t, 1, broken.conn.closes, "the connection whose redeclaration failed is closed")
+	assert.Empty(t, broken.ch.publishes)
+	assert.Len(t, good.ch.publishes, 1)
+	assert.Equal(t, 0, good.conn.closes)
+}
+
+func TestPublishStopsWhenTheContextEnds(t *testing.T) {
+	first := newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	refused := dialStep{err: errors.New("connection refused")}
+	d := &fakeDialer{script: []dialStep{refused, refused, refused, refused}}
+	w := &fakeWait{cancelAt: 3}
+	c := clientWith(first, d, w)
+
+	err := c.Publish(context.Background(), testEnvelope)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 2, d.calls)
+}
+
+func TestPublishDoesNotReconnectAfterCancel(t *testing.T) {
+	first := newSession()
+	first.ch.publishErr = errors.New("write failed")
+	d := &fakeDialer{}
+	w := &fakeWait{}
+	c := clientWith(first, d, w)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := c.Publish(ctx, testEnvelope)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 0, d.calls)
+	assert.Empty(t, w.waits)
+	assert.Equal(t, 0, first.conn.closes)
+}
+
+func TestPublishReconnectsAgainAfterACancelledReconnect(t *testing.T) {
+	first, second := newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	refused := dialStep{err: errors.New("connection refused")}
+	d := &fakeDialer{script: []dialStep{refused, {sess: second.session}}}
+	w := &fakeWait{cancelAt: 2}
+	c := clientWith(first, d, w)
+	require.ErrorIs(t, c.Publish(context.Background(), testEnvelope), context.Canceled)
+	w.cancelAt = 0
+
+	err := c.Publish(context.Background(), testEnvelope)
+
+	require.NoError(t, err)
+	assert.Len(t, second.ch.publishes, 1)
+}
+
+func TestPublishAfterCloseDoesNotReconnect(t *testing.T) {
+	first := newSession()
+	d := &fakeDialer{}
+	c := clientWith(first, d, &fakeWait{})
+	require.NoError(t, c.Close())
+
+	err := c.Publish(context.Background(), testEnvelope)
+
+	assert.ErrorIs(t, err, amqp.ErrClosed)
+	assert.Equal(t, 0, d.calls)
+}
+
+func TestReconnectLogsOncePerOutage(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	first, second := newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	refused := dialStep{err: errors.New("connection refused")}
+	d := &fakeDialer{script: []dialStep{refused, refused, {sess: second.session}}}
+	c := clientWith(first, d, &fakeWait{})
+
+	require.NoError(t, c.Publish(context.Background(), testEnvelope))
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	require.Len(t, lines, 2, "one line when the outage starts and one when it ends")
+	assert.Contains(t, lines[0], "WARN op=publish_failed exchange=a err=")
+	assert.Contains(t, lines[1], "op=broker_reconnected attempts=3 outage_ms=")
+}
+
+func TestSleepWaitsForTheDuration(t *testing.T) {
+	start := time.Now()
+
+	err := sleep(context.Background(), 30*time.Millisecond)
+
+	assert.NoError(t, err)
+	assert.GreaterOrEqual(t, time.Since(start), 30*time.Millisecond)
+}
+
+func TestSleepReturnsWhenTheContextEnds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+
+	err := sleep(ctx, 2*time.Second)
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), time.Second)
 }
