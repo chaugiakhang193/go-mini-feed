@@ -1,7 +1,8 @@
 // Command feed-gateway receives the multicast groups of one market. It joins
 // every group on the interface that owns SERVER_IP_ADDRESS, keeps the raw
-// packets of the groups marked raw_log, and counts what each group delivers.
-// With -print-config it prints the resolved configuration and exits.
+// packets of the groups marked raw_log, and publishes every packet unchanged
+// to the exchange and routing key of its group. With -print-config it prints
+// the resolved configuration and exits.
 package main
 
 import (
@@ -12,29 +13,28 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"maps"
 	"net"
 	"os"
 	"os/signal"
-	"slices"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/broker/rabbitmq"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
+	"github.com/chaugiakhang193/go-mini-feed/internal/gateway"
 	"github.com/chaugiakhang193/go-mini-feed/internal/logger"
 	"github.com/chaugiakhang193/go-mini-feed/internal/multicast"
 )
 
-// countInterval is how often the packet counts are logged while packets keep
-// arriving. Logging per packet would flood the log at feed rates.
-const countInterval = 10 * time.Second
+// connectionName is the name the broker shows for the gateway connection.
+const connectionName = "feed-gateway"
 
-// countPrefix starts the key of every per-group count in a log line.
-const countPrefix = "packets."
+// drainTimeout bounds how long the gateway keeps publishing what is queued
+// after Ctrl+C. A broker that is down at that moment does not hold the
+// process up.
+const drainTimeout = 3 * time.Second
 
 func main() {
 	configPath := flag.String("config", "configs/config.yaml", "application config (structure layer)")
@@ -79,15 +79,44 @@ func main() {
 	}
 	log.Printf("op=nic_selected nic=%s", nic)
 
+	// The broker is reached before any socket is opened. A wrong host, port,
+	// vhost or password stops the start-up here.
+	client, err := rabbitmq.Dial(ctx, rabbitmq.Config{
+		Host:     env.RabbitMQHost,
+		Port:     env.RabbitMQPort,
+		User:     env.RabbitMQUser,
+		Password: env.RabbitMQPassword,
+		VHost:    app.RabbitMQ.VHost,
+		Name:     connectionName,
+	})
+	if err != nil {
+		log.Fatalf("op=broker_connect_failed host=%s port=%d vhost=%s err=%v",
+			env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, err)
+	}
+	log.Printf("op=broker_connected host=%s port=%d vhost=%s name=%s",
+		env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, connectionName)
+
 	raw := logger.NewRaw(app.Gateway.RawLog.Dir, mc.Market, app.Gateway.RawLog.QueueSize)
-	ls, conns, err := join(mc, ifi, app.Gateway, raw)
+	sources, conns, err := join(mc, ifi, app.Gateway, raw)
 	if err != nil {
 		raw.Close()
+		client.Close()
 		log.Fatalf("op=join_failed err=%v", err)
 	}
 	defer closeAll(conns)
 
-	if _, err := run(ctx, ls, app.Gateway.QueueSize, raw); err != nil {
+	cfg := gateway.Config{
+		QueueSize:    app.Gateway.QueueSize,
+		DrainTimeout: drainTimeout,
+		Routes:       routes(mc),
+	}
+	_, runErr := gateway.Run(ctx, client, cfg, sources)
+	// Run returns after every listener has stopped. Nothing records any more,
+	// and the raw log can close.
+	rawErr := raw.Close()
+	log.Printf("op=raw_log_closed dropped=%d", raw.Dropped())
+	clientErr := client.Close()
+	if err := errors.Join(runErr, rawErr, clientErr); err != nil {
 		closeAll(conns)
 		log.Fatalf("op=gateway_failed err=%v", err)
 	}
@@ -95,8 +124,8 @@ func main() {
 
 // join opens one socket per group and logs the receive buffer each one got.
 // On an error it closes the sockets already open.
-func join(mc *config.Multicast, ifi *net.Interface, gw config.Gateway, raw *logger.Raw) ([]*multicast.Listener, []*net.UDPConn, error) {
-	var ls []*multicast.Listener
+func join(mc *config.Multicast, ifi *net.Interface, gw config.Gateway, raw *logger.Raw) ([]gateway.Source, []*net.UDPConn, error) {
+	var sources []gateway.Source
 	var conns []*net.UDPConn
 	for _, g := range mc.Groups {
 		conn, buf, err := multicast.Join(g, ifi, gw.ReadBufferBytes)
@@ -117,9 +146,19 @@ func join(mc *config.Multicast, ifi *net.Interface, gw config.Gateway, raw *logg
 			log.Printf("op=read_buffer group=%s requested=%d granted=unknown", g.Name, buf.Requested)
 		}
 		conns = append(conns, conn)
-		ls = append(ls, multicast.NewListener(g.Name, conn, gw.ReadDeadline, recorderFor(g, raw)))
+		sources = append(sources, multicast.NewListener(g.Name, conn, gw.ReadDeadline, recorderFor(g, raw)))
 	}
-	return ls, conns, nil
+	return sources, conns, nil
+}
+
+// routes maps each group name to the exchange and routing key of its file
+// entry.
+func routes(mc *config.Multicast) map[string]gateway.Route {
+	byGroup := make(map[string]gateway.Route, len(mc.Groups))
+	for _, g := range mc.Groups {
+		byGroup[g.Name] = gateway.Route{Exchange: g.Exchange, RoutingKey: g.RoutingKey}
+	}
+	return byGroup
 }
 
 // recorderFor returns raw for a group whose raw_log is on, and a nil
@@ -136,95 +175,6 @@ func closeAll(conns []*net.UDPConn) {
 	for _, c := range conns {
 		c.Close()
 	}
-}
-
-// run reads every listener until ctx ends or one listener fails, then stops
-// the others, closes raw and returns the packet count of each group. The
-// channel is closed only after every listener has returned, since a send on a
-// closed channel panics.
-func run(ctx context.Context, ls []*multicast.Listener, queueSize int, raw *logger.Raw) (map[string]uint64, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	out := make(chan multicast.Packet, queueSize)
-	errs := make(chan error, len(ls))
-	var wg sync.WaitGroup
-	for _, l := range ls {
-		wg.Go(func() {
-			if err := l.Run(ctx, out); err != nil {
-				errs <- err
-				cancel()
-			}
-		})
-	}
-	groups := make([]string, len(ls))
-	for i, l := range ls {
-		groups[i] = l.Group()
-	}
-	counted := make(chan map[string]uint64, 1)
-	go func() { counted <- count(out, groups) }()
-
-	<-ctx.Done()
-	stopping := time.Now()
-	wg.Wait()
-	close(out)
-	counts := <-counted
-	closeErr := raw.Close()
-	log.Printf("op=gateway_stopped %s raw_dropped=%d stop_ms=%d",
-		formatCounts(counts), raw.Dropped(), time.Since(stopping).Milliseconds())
-
-	close(errs)
-	var all []error
-	for err := range errs {
-		all = append(all, err)
-	}
-	if closeErr != nil {
-		all = append(all, closeErr)
-	}
-	return counts, errors.Join(all...)
-}
-
-// count stands in for the publisher: it drains out until the channel is
-// closed and logs the counts every countInterval while they grow. A group
-// that delivers no packet still appears in the result with a count of 0.
-func count(out <-chan multicast.Packet, groups []string) map[string]uint64 {
-	counts := make(map[string]uint64, len(groups))
-	for _, g := range groups {
-		counts[g] = 0
-	}
-	var total, reported uint64
-	ticker := time.NewTicker(countInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case p, ok := <-out:
-			if !ok {
-				return counts
-			}
-			counts[p.Group]++
-			total++
-		case <-ticker.C:
-			if total != reported {
-				log.Printf("op=packets total=%d %s", total, formatCounts(counts))
-				reported = total
-			}
-		}
-	}
-}
-
-// formatCounts writes the counts as packets.<group>=n pairs sorted by group
-// name. The fixed keys of the log lines (op, total, raw_dropped, stop_ms) hold
-// no dot. Validate accepts only lower-case letters, digits and underscores in a
-// group name. Every pair stays one key=value field.
-func formatCounts(counts map[string]uint64) string {
-	var b strings.Builder
-	for i, group := range slices.Sorted(maps.Keys(counts)) {
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		fmt.Fprintf(&b, "%s%s=%d", countPrefix, group, counts[group])
-	}
-	return b.String()
 }
 
 func printConfig(w io.Writer, app *config.App, mc *config.Multicast, env *config.Env) {

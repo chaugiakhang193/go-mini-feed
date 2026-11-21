@@ -26,7 +26,7 @@ smoke: ## Check vhosts, the dev user and Redis in the running stack
 config: ## Load and print the gateway configuration
 	go run ./cmd/feed-gateway -print-config
 
-gateway: ## Receive the multicast groups and keep the raw feed (Ctrl+C stops)
+gateway: ## Receive the multicast groups and publish them to RabbitMQ (needs make up; Ctrl+C stops)
 	go run ./cmd/feed-gateway
 
 sim: ## Send simulated market data to the multicast groups (Ctrl+C stops)

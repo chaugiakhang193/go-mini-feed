@@ -17,7 +17,7 @@ measure what happens when they are done wrong.
 | Configuration: YAML structure + environment values, validated on load | done |
 | FIX 4.4 codec: encoding, decoding, BodyLength and CheckSum checks, repeating groups | done |
 | RabbitMQ labs: unroutable messages, publisher confirms, durability across a restart, retry limits, per-key order in a worker pool | done |
-| `feed-gateway` | receives every group, keeps the raw feed on disk and counts packets; publishing planned |
+| `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ; publisher confirms planned |
 | `feed-sim` (exchange simulator) | done |
 | `feed-processor` | planned |
 | `feed-consumer` | planned |
@@ -171,12 +171,34 @@ go run ./cmd/feed-sim -scenario stream -count 200 -drop 0.1 -dup 0.05 -reorder 0
 assigned, so a receiver sees gaps, repeats and out-of-order numbers. `-transport unicast` sends to `127.0.0.1` on the
 same ports instead of the groups. At the end it logs one `op=sim_done` line per packet kind with the counts.
 
-The gateway needs no containers yet. Start it first, then the simulator in a second terminal; Ctrl+C stops it:
+The gateway needs the stack (`make up`). Start it first, then the simulator in a second terminal; Ctrl+C stops it:
 
 ```bash
 make gateway                                          # go run ./cmd/feed-gateway
 go run ./cmd/feed-sim -scenario stream -rate 50 -count 100
 ```
+
+At start-up it connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic exchange for
+every exchange named in the group file. A broker that is down at that moment stops the start-up with
+`op=broker_connect_failed` and no password in the message. Every packet is then published unchanged to the exchange
+and routing key of its group. To look at the messages, bind a queue to the exchange once the gateway has declared it
+and read the queue in the management UI (`http://localhost:15673`, Queues, Get messages):
+
+```bash
+A='curl -s -u lab:lab -H content-type:application/json'; B=http://localhost:15673/api
+$A -X PUT $B/queues/%2Flab/LAB_demo_all_messages -d '{"durable":true}'
+$A -X POST $B/bindings/%2Flab/e/demo_all_raw/q/LAB_demo_all_messages -d '{"routing_key":"#"}'
+```
+
+A publish that fails closes the connection, connects again after 200 ms (doubling up to 5 s), declares the exchanges
+again and sends the same message, until it goes through. The gateway logs one `WARN op=publish_failed` when the
+outage starts and one `op=broker_reconnected` with the number of attempts when it ends. No message is dropped by the
+gateway. While the broker is down the channel between the listeners and the publisher fills up, and the listeners
+wait. Publishing uses neither confirms nor persistent messages: a publish that returns means the bytes were written to
+the socket, not that a queue holds the message (see [publisher confirms](https://www.rabbitmq.com/docs/confirms)).
+
+On Ctrl+C the listeners stop first and the publisher then sends what is still queued, for at most 3 seconds.
+`op=gateway_stopped` reports `published` and `unpublished`.
 
 It joins every group on the interface that owns `SERVER_IP_ADDRESS` (empty: the kernel picks one from its routing
 table). An address on no interface, or on an interface that is down or has no `MULTICAST` flag, such as a Linux
@@ -257,9 +279,12 @@ a single goroutine prints from it, so lines of different groups never interleave
 ## Layout
 
 ```
-cmd/feed-gateway/          gateway: joins the groups, raw log, packet counts, shutdown on Ctrl+C
+cmd/feed-gateway/          gateway: joins the groups, raw log, publishes to RabbitMQ, shutdown on Ctrl+C
 cmd/feed-sim/              exchange simulator: flags, UDP sockets, shutdown on Ctrl+C
+internal/broker/           the Broker interface the binaries publish through
+internal/broker/rabbitmq/  RabbitMQ client: durable topic exchanges, publish, reconnect with backoff
 internal/config/           YAML + environment loading and validation
+internal/gateway/          one publisher for all listeners: routing, drain on shutdown
 internal/fix/              FIX tag=value encoding, decoding and repeating groups
 internal/logger/           raw feed files per day, market and group
 internal/multicast/        interface choice, group join, receive buffer check, read loop

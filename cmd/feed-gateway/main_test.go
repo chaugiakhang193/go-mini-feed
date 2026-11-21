@@ -7,13 +7,16 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
+	"github.com/chaugiakhang193/go-mini-feed/internal/gateway"
 	"github.com/chaugiakhang193/go-mini-feed/internal/logger"
 	"github.com/chaugiakhang193/go-mini-feed/internal/multicast"
 )
@@ -45,6 +48,45 @@ func TestMask(t *testing.T) {
 	assert.Equal(t, "******", mask("a much longer secret"))
 }
 
+func TestRoutesFollowTheGroupFile(t *testing.T) {
+	mc, err := config.LoadMulticast("../../configs/multicast/demo.yaml")
+	require.NoError(t, err)
+
+	got := routes(mc)
+
+	want := gateway.Route{Exchange: "demo_all_raw", RoutingKey: "all"}
+	assert.Equal(t, map[string]gateway.Route{
+		"security_definition": want,
+		"price":               want,
+		"snapshot":            want,
+		"heartbeat":           want,
+	}, got)
+}
+
+// recordingBroker keeps what the gateway publishes. It stands in for the
+// broker so that these tests need no RabbitMQ.
+type recordingBroker struct {
+	mu        sync.Mutex
+	declared  []string
+	published []broker.Envelope
+}
+
+func (r *recordingBroker) DeclareExchange(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.declared = append(r.declared, name)
+	return nil
+}
+
+func (r *recordingBroker) Publish(_ context.Context, e broker.Envelope) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.published = append(r.published, e)
+	return nil
+}
+
+func (r *recordingBroker) Close() error { return nil }
+
 // loopbackListener opens a unicast socket on 127.0.0.1 for group and returns
 // its listener and a client connected to it.
 func loopbackListener(t *testing.T, group string, rec multicast.Recorder) (*multicast.Listener, *net.UDPConn) {
@@ -60,22 +102,32 @@ func loopbackListener(t *testing.T, group string, rec multicast.Recorder) (*mult
 
 const testDeadline = 500 * time.Millisecond
 
-func TestRunCountsEachGroupAndStopsOnCancel(t *testing.T) {
+func TestGatewayPublishesEachGroupAndStopsOnCancel(t *testing.T) {
 	dir := t.TempDir()
 	raw := logger.NewRaw(dir, "demo", 16)
 	on, off := true, false
 	a, clientA := loopbackListener(t, "a", recorderFor(config.Group{RawLog: &on}, raw))
 	b, clientB := loopbackListener(t, "b", recorderFor(config.Group{RawLog: &off}, raw))
 	c, _ := loopbackListener(t, "c", nil)
+	rb := &recordingBroker{}
+	cfg := gateway.Config{
+		QueueSize:    16,
+		DrainTimeout: time.Second,
+		Routes: map[string]gateway.Route{
+			"a": {Exchange: "ex", RoutingKey: "ka"},
+			"b": {Exchange: "ex", RoutingKey: "kb"},
+			"c": {Exchange: "ex", RoutingKey: "kc"},
+		},
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	type result struct {
-		counts map[string]uint64
-		err    error
+		stats gateway.Stats
+		err   error
 	}
 	done := make(chan result, 1)
 	go func() {
-		counts, err := run(ctx, []*multicast.Listener{a, b, c}, 16, raw)
-		done <- result{counts, err}
+		stats, err := gateway.Run(ctx, rb, cfg, []gateway.Source{a, b, c})
+		done <- result{stats, err}
 	}()
 
 	for _, msg := range []string{"a1", "a2"} {
@@ -84,20 +136,32 @@ func TestRunCountsEachGroupAndStopsOnCancel(t *testing.T) {
 	}
 	_, err := clientB.Write([]byte("b1"))
 	require.NoError(t, err)
-	// Loopback datagrams reach the sockets at once; the pause lets the
+	// Loopback datagrams reach the sockets at once. The pause lets the
 	// readers hand them over before the cancel.
 	time.Sleep(200 * time.Millisecond)
 	cancel()
 	cancelled := time.Now()
 
+	var res result
 	select {
-	case res := <-done:
-		require.NoError(t, res.err)
-		assert.Equal(t, map[string]uint64{"a": 2, "b": 1, "c": 0}, res.counts)
+	case res = <-done:
 	case <-time.After(2 * time.Second):
-		require.FailNow(t, "run did not return after cancel")
+		require.FailNow(t, "Run did not return after cancel")
 	}
 	assert.LessOrEqual(t, time.Since(cancelled), testDeadline+100*time.Millisecond)
+	require.NoError(t, res.err)
+	require.NoError(t, raw.Close())
+	assert.Equal(t, map[string]uint64{"a": 2, "b": 1, "c": 0}, res.stats.Packets)
+	assert.Equal(t, uint64(3), res.stats.Published)
+	assert.Equal(t, []string{"ex"}, rb.declared)
+	// The listeners run on their own goroutines. Only the order within a
+	// group is fixed.
+	bodies := map[string][]string{}
+	for _, e := range rb.published {
+		assert.Equal(t, "ex", e.Exchange)
+		bodies[e.RoutingKey] = append(bodies[e.RoutingKey], string(e.Body))
+	}
+	assert.Equal(t, map[string][]string{"ka": {"a1", "a2"}, "kb": {"b1"}}, bodies)
 
 	// The day directory is matched with a wildcard so the test does not
 	// depend on the date at which the packets were received. Two packets that
@@ -118,25 +182,26 @@ func TestRunCountsEachGroupAndStopsOnCancel(t *testing.T) {
 	assert.Empty(t, rawB)
 }
 
-func TestFormatCountsKeepsGroupsApartFromFixedKeys(t *testing.T) {
-	got := formatCounts(map[string]uint64{"op": 0, "price": 3})
-
-	assert.Equal(t, "packets.op=0 packets.price=3", got)
-}
-
 // brokenConn fails every read with a socket error.
 type brokenConn struct{}
 
 func (brokenConn) Read([]byte) (int, error)        { return 0, errors.New("boom") }
 func (brokenConn) SetReadDeadline(time.Time) error { return nil }
 
-func TestRunStopsEveryListenerWhenOneFails(t *testing.T) {
-	raw := logger.NewRaw(t.TempDir(), "demo", 16)
+func TestGatewayStopsEveryListenerWhenOneFails(t *testing.T) {
 	healthy, _ := loopbackListener(t, "a", nil)
 	broken := multicast.NewListener("b", brokenConn{}, testDeadline, nil)
+	cfg := gateway.Config{
+		QueueSize:    16,
+		DrainTimeout: time.Second,
+		Routes: map[string]gateway.Route{
+			"a": {Exchange: "ex", RoutingKey: "ka"},
+			"b": {Exchange: "ex", RoutingKey: "kb"},
+		},
+	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := run(context.Background(), []*multicast.Listener{healthy, broken}, 16, raw)
+		_, err := gateway.Run(context.Background(), &recordingBroker{}, cfg, []gateway.Source{healthy, broken})
 		done <- err
 	}()
 
@@ -146,7 +211,7 @@ func TestRunStopsEveryListenerWhenOneFails(t *testing.T) {
 		assert.Contains(t, err.Error(), "group b")
 		assert.Contains(t, err.Error(), "boom")
 	case <-time.After(2 * time.Second):
-		require.FailNow(t, "run kept going after a listener failed")
+		require.FailNow(t, "Run kept going after a listener failed")
 	}
 }
 
