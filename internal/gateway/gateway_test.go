@@ -1,0 +1,433 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
+	"github.com/chaugiakhang193/go-mini-feed/internal/multicast"
+)
+
+func TestMain(m *testing.M) {
+	log.SetOutput(io.Discard)
+	os.Exit(m.Run())
+}
+
+// fakeBroker records what the gateway declares and publishes. Like amqp091,
+// its Publish returns the context error before it does anything else when
+// the context has ended.
+type fakeBroker struct {
+	mu         sync.Mutex
+	declared   []string
+	published  []broker.Envelope
+	declareErr error
+	publishErr error
+
+	// release, when set, holds the first Publish until it is closed.
+	release chan struct{}
+	// untilCtx makes every Publish wait until its context ends.
+	untilCtx bool
+	// blocked is closed when a Publish starts to wait.
+	blocked     chan struct{}
+	blockedOnce sync.Once
+}
+
+func newFakeBroker() *fakeBroker {
+	return &fakeBroker{blocked: make(chan struct{})}
+}
+
+func (f *fakeBroker) DeclareExchange(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.declared = append(f.declared, name)
+	return f.declareErr
+}
+
+func (f *fakeBroker) Publish(ctx context.Context, e broker.Envelope) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	if f.untilCtx {
+		f.blockedOnce.Do(func() { close(f.blocked) })
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if f.release != nil {
+		f.blockedOnce.Do(func() { close(f.blocked) })
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if f.publishErr != nil {
+		return f.publishErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.published = append(f.published, e)
+	return nil
+}
+
+func (f *fakeBroker) Close() error { return nil }
+
+func (f *fakeBroker) declaredNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.declared...)
+}
+
+func (f *fakeBroker) publishedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.published)
+}
+
+func (f *fakeBroker) publishedEnvelopes() []broker.Envelope {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]broker.Envelope(nil), f.published...)
+}
+
+// fakeSource sends its packets, then waits for the context or returns err.
+type fakeSource struct {
+	group   string
+	packets []multicast.Packet
+	err     error
+
+	mu              sync.Mutex
+	started         bool
+	sent            int
+	declaredAtStart int
+	stopped         bool
+	broker          *fakeBroker
+}
+
+func (s *fakeSource) Group() string { return s.group }
+
+func (s *fakeSource) Run(ctx context.Context, out chan<- multicast.Packet) error {
+	s.mu.Lock()
+	s.started = true
+	if s.broker != nil {
+		s.declaredAtStart = len(s.broker.declaredNames())
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.stopped = true
+		s.mu.Unlock()
+	}()
+	for _, p := range s.packets {
+		select {
+		case out <- p:
+			s.mu.Lock()
+			s.sent++
+			s.mu.Unlock()
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	if s.err != nil {
+		return s.err
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (s *fakeSource) hasStarted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
+}
+
+func (s *fakeSource) hasStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+func packets(group, prefix string, n int) []multicast.Packet {
+	ps := make([]multicast.Packet, n)
+	for i := range ps {
+		ps[i] = multicast.Packet{Group: group, Data: []byte(fmt.Sprintf("%s-%04d", prefix, i))}
+	}
+	return ps
+}
+
+type result struct {
+	stats Stats
+	err   error
+}
+
+func startRun(ctx context.Context, b broker.Broker, cfg Config, sources ...Source) <-chan result {
+	done := make(chan result, 1)
+	go func() {
+		stats, err := Run(ctx, b, cfg, sources)
+		done <- result{stats, err}
+	}()
+	return done
+}
+
+func finish(t *testing.T, done <-chan result) result {
+	t.Helper()
+	select {
+	case res := <-done:
+		return res
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "Run did not return")
+		return result{}
+	}
+}
+
+func waitForPublished(t *testing.T, b *fakeBroker, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return b.publishedCount() >= n }, 3*time.Second, time.Millisecond,
+		"%d envelopes were not published", n)
+}
+
+func config(routes map[string]Route) Config {
+	return Config{QueueSize: 64, DrainTimeout: time.Second, Routes: routes}
+}
+
+func TestRunPublishesEachGroupToItsRoute(t *testing.T) {
+	b := newFakeBroker()
+	a := &fakeSource{group: "a", packets: []multicast.Packet{{Group: "a", Data: []byte("a\x01\n1")}}}
+	c := &fakeSource{group: "b", packets: []multicast.Packet{{Group: "b", Data: []byte("b2")}}}
+	routes := map[string]Route{"a": {"ex1", "k1"}, "b": {"ex2", "k2"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(routes), a, c)
+
+	waitForPublished(t, b, 2)
+	cancel()
+	res := finish(t, done)
+
+	require.NoError(t, res.err)
+	got := map[string]broker.Envelope{}
+	for _, e := range b.publishedEnvelopes() {
+		got[e.RoutingKey] = e
+	}
+	assert.Equal(t, broker.Envelope{Exchange: "ex1", RoutingKey: "k1", Body: []byte("a\x01\n1")}, got["k1"])
+	assert.Equal(t, broker.Envelope{Exchange: "ex2", RoutingKey: "k2", Body: []byte("b2")}, got["k2"])
+	assert.Equal(t, uint64(2), res.stats.Published)
+}
+
+func TestRunKeepsTheOrderOfEachGroup(t *testing.T) {
+	b := newFakeBroker()
+	a := &fakeSource{group: "a", packets: packets("a", "a", 1000)}
+	c := &fakeSource{group: "b", packets: packets("b", "b", 1000)}
+	cfg := config(map[string]Route{"a": {"ex", "a"}, "b": {"ex", "b"}})
+	cfg.QueueSize = 16
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, cfg, a, c)
+
+	waitForPublished(t, b, 2000)
+	cancel()
+	res := finish(t, done)
+
+	require.NoError(t, res.err)
+	var gotA, gotB []string
+	for _, e := range b.publishedEnvelopes() {
+		if e.RoutingKey == "a" {
+			gotA = append(gotA, string(e.Body))
+		} else {
+			gotB = append(gotB, string(e.Body))
+		}
+	}
+	for i := 0; i < 1000; i++ {
+		require.Equal(t, fmt.Sprintf("a-%04d", i), gotA[i])
+		require.Equal(t, fmt.Sprintf("b-%04d", i), gotB[i])
+	}
+	assert.Len(t, gotA, 1000)
+	assert.Len(t, gotB, 1000)
+}
+
+func TestRunDeclaresEachExchangeOnceBeforeAnySource(t *testing.T) {
+	b := newFakeBroker()
+	routes := map[string]Route{"a": {"ex2", "k"}, "b": {"ex1", "k"}, "c": {"ex1", "k"}}
+	sources := []*fakeSource{{group: "a", broker: b}, {group: "b", broker: b}, {group: "c", broker: b}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(routes), sources[0], sources[1], sources[2])
+
+	require.Eventually(t, func() bool {
+		return sources[0].hasStarted() && sources[1].hasStarted() && sources[2].hasStarted()
+	}, 3*time.Second, time.Millisecond)
+	cancel()
+	require.NoError(t, finish(t, done).err)
+
+	assert.Equal(t, []string{"ex1", "ex2"}, b.declaredNames())
+	for _, s := range sources {
+		assert.Equal(t, 2, s.declaredAtStart, "group %s started before both declarations", s.group)
+	}
+}
+
+func TestRunStartsNoSourceWhenADeclareFails(t *testing.T) {
+	b := newFakeBroker()
+	boom := errors.New("precondition failed")
+	b.declareErr = boom
+	a := &fakeSource{group: "a"}
+	routes := map[string]Route{"a": {"ex", "k"}}
+
+	res := finish(t, startRun(context.Background(), b, config(routes), a))
+
+	require.ErrorIs(t, res.err, boom)
+	assert.Contains(t, res.err.Error(), "declare exchange ex")
+	assert.False(t, a.hasStarted())
+}
+
+func TestRunRejectsAGroupWithoutARoute(t *testing.T) {
+	b := newFakeBroker()
+	a := &fakeSource{group: "a"}
+	c := &fakeSource{group: "c"}
+	routes := map[string]Route{"a": {"ex", "k"}}
+
+	res := finish(t, startRun(context.Background(), b, config(routes), a, c))
+
+	require.Error(t, res.err)
+	assert.Contains(t, res.err.Error(), "group c has no route")
+	assert.Empty(t, b.declaredNames())
+	assert.False(t, a.hasStarted())
+	assert.False(t, c.hasStarted())
+}
+
+func TestRunPublishesWhatIsQueuedAfterCancel(t *testing.T) {
+	b := newFakeBroker()
+	b.release = make(chan struct{})
+	a := &fakeSource{group: "a", packets: packets("a", "a", 50)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(map[string]Route{"a": {"ex", "k"}}), a)
+	waitBlocked(t, b)
+	waitSent(t, a, len(a.packets))
+
+	cancel()
+	close(b.release)
+	res := finish(t, done)
+
+	require.NoError(t, res.err)
+	assert.Equal(t, uint64(50), res.stats.Published)
+	assert.Equal(t, uint64(0), res.stats.Unpublished)
+	assert.Equal(t, uint64(50), res.stats.Packets["a"])
+}
+
+func TestRunGivesUpTheDrainAfterTheTimeout(t *testing.T) {
+	b := newFakeBroker()
+	b.untilCtx = true
+	a := &fakeSource{group: "a", packets: packets("a", "a", 5)}
+	cfg := config(map[string]Route{"a": {"ex", "k"}})
+	cfg.DrainTimeout = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, cfg, a)
+	waitBlocked(t, b)
+	waitSent(t, a, len(a.packets))
+
+	cancel()
+	cancelled := time.Now()
+	res := finish(t, done)
+
+	require.NoError(t, res.err)
+	assert.LessOrEqual(t, time.Since(cancelled), cfg.DrainTimeout+300*time.Millisecond)
+	assert.Equal(t, uint64(0), res.stats.Published)
+	assert.Equal(t, uint64(5), res.stats.Unpublished)
+}
+
+func TestRunStopsEverySourceWhenOneFails(t *testing.T) {
+	b := newFakeBroker()
+	healthy := &fakeSource{group: "a"}
+	boom := errors.New("socket failed")
+	broken := &fakeSource{group: "b", err: boom}
+	routes := map[string]Route{"a": {"ex", "k"}, "b": {"ex", "k"}}
+
+	res := finish(t, startRun(context.Background(), b, config(routes), healthy, broken))
+
+	require.ErrorIs(t, res.err, boom)
+	assert.True(t, healthy.hasStopped())
+}
+
+func TestRunCountsGroupsWithoutPackets(t *testing.T) {
+	b := newFakeBroker()
+	a := &fakeSource{group: "a", packets: packets("a", "a", 2)}
+	idle := &fakeSource{group: "idle"}
+	routes := map[string]Route{"a": {"ex", "k"}, "idle": {"ex", "k"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(routes), a, idle)
+
+	waitForPublished(t, b, 2)
+	cancel()
+	res := finish(t, done)
+
+	assert.Equal(t, map[string]uint64{"a": 2, "idle": 0}, res.stats.Packets)
+}
+
+func TestRunLogsTheFinalCounts(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	b := newFakeBroker()
+	a := &fakeSource{group: "a", packets: packets("a", "a", 3)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(map[string]Route{"a": {"ex", "k"}}), a)
+
+	waitForPublished(t, b, 3)
+	cancel()
+	finish(t, done)
+
+	assert.Contains(t, out.String(), "op=gateway_stopped packets.a=3 published=3 unpublished=0 stop_ms=")
+}
+
+func TestRunLogsAnAbandonedPublishOnce(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	b := newFakeBroker()
+	b.publishErr = errors.New("broker refused")
+	a := &fakeSource{group: "a", packets: packets("a", "a", 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(map[string]Route{"a": {"ex", "k"}}), a)
+
+	require.Eventually(t, func() bool { return a.hasStarted() }, 3*time.Second, time.Millisecond)
+	waitSent(t, a, len(a.packets))
+	cancel()
+	res := finish(t, done)
+
+	assert.Equal(t, uint64(4), res.stats.Unpublished)
+	assert.Equal(t, 1, strings.Count(out.String(), "WARN op=publish_abandoned err=broker refused"))
+}
+
+func TestFormatCountsKeepsGroupsApartFromFixedKeys(t *testing.T) {
+	got := formatCounts(map[string]uint64{"op": 0, "price": 3})
+
+	assert.Equal(t, "packets.op=0 packets.price=3", got)
+}
+
+func waitBlocked(t *testing.T, b *fakeBroker) {
+	t.Helper()
+	select {
+	case <-b.blocked:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "Publish never started to wait")
+	}
+}
+
+// waitSent waits until s has put n packets into the channel. A cancel before
+// that would make the source drop the packets it has not sent.
+func waitSent(t *testing.T, s *fakeSource, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.sent >= n
+	}, 3*time.Second, time.Millisecond, "the source did not send %d packets", n)
+}
