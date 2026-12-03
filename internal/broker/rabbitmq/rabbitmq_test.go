@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ type fakeChannel struct {
 	publishes  []publishCall
 	declareErr error
 	publishErr error
+	// onPublish runs after a publish is recorded, before the error is returned.
+	onPublish func()
 }
 
 func (f *fakeChannel) ExchangeDeclare(name, kind string, durable, autoDelete, internal, noWait bool, args amqp.Table) error {
@@ -45,6 +48,9 @@ func (f *fakeChannel) ExchangeDeclare(name, kind string, durable, autoDelete, in
 
 func (f *fakeChannel) PublishWithContext(_ context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
 	f.publishes = append(f.publishes, publishCall{exchange, key, mandatory, immediate, msg})
+	if f.onPublish != nil {
+		f.onPublish()
+	}
 	return f.publishErr
 }
 
@@ -57,6 +63,20 @@ type fakeConn struct {
 func (f *fakeConn) Close() error {
 	f.closes++
 	return f.err
+}
+
+// fakeRawConn is the TCP connection of a session. Close sleeps for delay and
+// counts the call.
+type fakeRawConn struct {
+	net.Conn
+	delay  time.Duration
+	closes atomic.Int32
+}
+
+func (f *fakeRawConn) Close() error {
+	time.Sleep(f.delay)
+	f.closes.Add(1)
+	return nil
 }
 
 func clientOn(ch *fakeChannel, conn *fakeConn) *Client {
@@ -349,7 +369,10 @@ func TestPublishDoesNotReconnectAfterCancel(t *testing.T) {
 	w := &fakeWait{}
 	c := clientWith(first, d, w)
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
+	// The context ends during the failed publish, after the first check of
+	// the context in Publish.
+	first.ch.onPublish = cancel
 
 	err := c.Publish(ctx, testEnvelope)
 
@@ -357,6 +380,22 @@ func TestPublishDoesNotReconnectAfterCancel(t *testing.T) {
 	assert.Equal(t, 0, d.calls)
 	assert.Empty(t, w.waits)
 	assert.Equal(t, 0, first.conn.closes)
+}
+
+func TestPublishWithAnEndedContextKeepsTheConnection(t *testing.T) {
+	ch := &fakeChannel{}
+	raw := &fakeRawConn{}
+	c := clientOn(ch, &fakeConn{})
+	c.raw = raw
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Publish has returned, and with it the stop of its watch. An abort would be counted by now.
+	err := c.Publish(ctx, testEnvelope)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), raw.closes.Load(), "the connection stays open")
+	assert.Empty(t, ch.publishes)
 }
 
 func TestPublishReconnectsAgainAfterACancelledReconnect(t *testing.T) {
