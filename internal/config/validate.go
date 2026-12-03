@@ -7,6 +7,10 @@ import (
 	"regexp"
 )
 
+// maxShortString is the byte limit for AMQP 0-9-1 short strings.
+// Exchange names and routing keys use this format with a one-byte length.
+const maxShortString = 255
+
 // namePattern is the form of a market or a group name. Both become part of
 // file paths and log keys.
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -73,6 +77,14 @@ func (a *App) Validate() error {
 // same stream.
 func (m *Multicast) Validate() error {
 	var errs []error
+	shortString := func(name, v string) {
+		switch {
+		case v == "":
+			errs = append(errs, fmt.Errorf("%s is required", name))
+		case len(v) > maxShortString:
+			errs = append(errs, fmt.Errorf("%s is %d bytes, the limit is %d", name, len(v), maxShortString))
+		}
+	}
 
 	if !namePattern.MatchString(m.Market) {
 		errs = append(errs, fmt.Errorf("market %q (from the file name) must match %s", m.Market, namePattern))
@@ -123,12 +135,8 @@ func (m *Multicast) Validate() error {
 		if g.RawLog == nil {
 			errs = append(errs, fmt.Errorf("%s is required (true or false)", field("raw_log")))
 		}
-		if g.Exchange == "" {
-			errs = append(errs, fmt.Errorf("%s is required", field("exchange")))
-		}
-		if g.RoutingKey == "" {
-			errs = append(errs, fmt.Errorf("%s is required", field("routing_key")))
-		}
+		shortString(field("exchange"), g.Exchange)
+		shortString(field("routing_key"), g.RoutingKey)
 	}
 
 	return errors.Join(errs...)

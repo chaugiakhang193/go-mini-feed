@@ -101,6 +101,45 @@ func TestMulticastValidate(t *testing.T) {
 			wantErr: []string{"groups[0].exchange is required", "groups[0].routing_key is required"},
 		},
 		{
+			name:   "routing key of 255 bytes is accepted",
+			market: "demo",
+			groups: func() []Group {
+				g := validGroup()
+				g.RoutingKey = strings.Repeat("a", 255)
+				return []Group{g}
+			},
+		},
+		{
+			name:   "routing key of 256 bytes is rejected",
+			market: "demo",
+			groups: func() []Group {
+				g := validGroup()
+				g.RoutingKey = strings.Repeat("a", 256)
+				return []Group{g}
+			},
+			wantErr: []string{"groups[0].routing_key is 256 bytes, the limit is 255"},
+		},
+		{
+			name:   "multibyte routing key of 300 bytes is rejected",
+			market: "demo",
+			groups: func() []Group {
+				g := validGroup()
+				g.RoutingKey = strings.Repeat("é", 150)
+				return []Group{g}
+			},
+			wantErr: []string{"groups[0].routing_key is 300 bytes"},
+		},
+		{
+			name:   "exchange of 256 bytes is rejected",
+			market: "demo",
+			groups: func() []Group {
+				g := validGroup()
+				g.Exchange = strings.Repeat("a", 256)
+				return []Group{g}
+			},
+			wantErr: []string{"groups[0].exchange is 256 bytes, the limit is 255"},
+		},
+		{
 			name:    "missing raw_log is an error, not a silent false",
 			market:  "demo",
 			groups:  func() []Group { g := validGroup(); g.RawLog = nil; return []Group{g} },
