@@ -33,6 +33,11 @@ const (
 // It is the timeout the library applies when it opens the connection itself.
 const dialTimeout = 30 * time.Second
 
+// closeTimeout bounds the wait for the broker to confirm a close. A broker
+// that has not answered connection.close by then has its TCP connection
+// closed.
+const closeTimeout = 2 * time.Second
+
 // Config says where and how to connect.
 type Config struct {
 	Host     string
@@ -358,13 +363,25 @@ func (c *Client) abort() {
 // Close closes the connection and ends reconnection. Publish returns
 // amqp.ErrClosed afterwards. A connection the broker or the network already
 // closed counts as closed. Calling Close again does nothing.
+//
+// Close waits closeTimeout for the broker to confirm the close. A broker that
+// has not answered by then has its TCP connection closed, and Close returns
+// an error that says the close was not confirmed. The last packet written
+// may not have reached the broker in that case.
 func (c *Client) Close() error {
 	c.closed = true
 	if c.sess == nil {
 		return nil
 	}
+	// The library has no timeout of its own for connection.close-ok. The timer
+	// closes the TCP connection, and the library returns an error.
+	timer := time.AfterFunc(closeTimeout, c.abort)
 	err := c.sess.conn.Close()
+	timedOut := !timer.Stop()
 	c.sess = nil
+	if timedOut && err != nil {
+		return fmt.Errorf("broker did not confirm the close within %s: %w", closeTimeout, err)
+	}
 	if errors.Is(err, amqp.ErrClosed) {
 		return nil
 	}

@@ -392,3 +392,42 @@ func TestWatchStopWaitsForTheAbort(t *testing.T) {
 
 	assert.Equal(t, int32(1), raw.closes.Load(), "stop returned before abort had closed the connection")
 }
+
+// connection.close is never answered. The broker stays silent, or keeps
+// sending heartbeats. In both cases Close has to give up on its own.
+func TestCloseGivesUpAfterTheTimeout(t *testing.T) {
+	cases := []struct {
+		name  string
+		beats bool
+	}{
+		{"silent", false},
+		{"with_heartbeats", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newStallServer(t, stallSpec{at: connectionClose, beats: tc.beats})
+			c, err := Dial(context.Background(), srv.config())
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			started := time.Now()
+			go func() { done <- c.Close() }()
+			limit := time.NewTimer(8 * time.Second)
+			defer limit.Stop()
+			srv.waitUntilHeld(t)
+
+			var closeErr error
+			select {
+			case closeErr = <-done:
+			case <-limit.C:
+				srv.release()
+				<-done
+				t.Fatal("Close is still blocked 8 s after the call")
+			}
+			took := time.Since(started)
+			assert.ErrorContains(t, closeErr, "did not confirm the close within 2s")
+			assert.GreaterOrEqual(t, took, closeTimeout)
+			assert.Less(t, took, closeTimeout+time.Second, "time from the call to the return")
+		})
+	}
+}
