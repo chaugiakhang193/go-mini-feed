@@ -68,6 +68,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore the default signal handlers when shutdown begins.
+	// A second signal terminates the process without waiting for the drain.
+	context.AfterFunc(ctx, stop)
 
 	ifi, err := multicast.FindInterface(env.ServerIPAddress)
 	if err != nil {
@@ -115,8 +118,11 @@ func main() {
 	// and the raw log can close.
 	rawErr := raw.Close()
 	log.Printf("op=raw_log_closed dropped=%d", raw.Dropped())
-	clientErr := client.Close()
-	if err := errors.Join(runErr, rawErr, clientErr); err != nil {
+	// By the time the broker connection closes, Run has counted unsent packets in unpublished.
+	if err := client.Close(); err != nil {
+		log.Printf("WARN op=broker_close_failed err=%v", err)
+	}
+	if err := errors.Join(runErr, rawErr); err != nil {
 		closeAll(conns)
 		log.Fatalf("op=gateway_failed err=%v", err)
 	}
