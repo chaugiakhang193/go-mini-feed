@@ -7,10 +7,13 @@
 // numbers its own messages, and each stream has its own MsgType.
 //
 // The replica may miss messages. A full replica queue, an open breaker and a
-// failed publish all drop one. What reaches the replica must keep the primary
-// order and must not hold a message the primary never got. The verdict line is
-// verdict=ok when no replica stream has a seq out of order and no replica
-// message is extra. Otherwise it is verdict=fail and the exit code is 1.
+// failed publish all drop one. What reaches the replica must be a subsequence
+// of what reached the primary, message by message. A seq can occur more than
+// once in a stream, for example when the simulator runs twice, and each
+// occurrence is a message of its own. Every count of the comparison is a
+// number of messages. The verdict line is verdict=ok when no replica stream
+// has an order break and no replica message is extra. Otherwise it is
+// verdict=fail and the exit code is 1.
 //
 // From the repository root with the local stack up (make up):
 //
@@ -113,12 +116,12 @@ func audit(primary, replica string, idle time.Duration) bool {
 		c := compareStreams(primarySeqs[msgType], replicaSeqs[msgType])
 		printTally(primary, msgType, c.primary)
 		printTally(replica, msgType, c.replica)
-		fmt.Printf("compare msg_type=%s missing=%d extra=%d replica_order_breaks=%d\n",
-			msgType, c.missing, c.extra, c.orderBreaks)
+		fmt.Printf("compare msg_type=%s matched_msgs=%d missing_msgs=%d extra_msgs=%d replica_order_breaks=%d\n",
+			msgType, c.matched, c.missing, c.extra, c.orderBreaks)
 		total.add(c)
 	}
-	fmt.Printf("total primary=%d replica=%d missing=%d extra=%d replica_out_of_order=%d replica_order_breaks=%d\n",
-		total.primary.count, total.replica.count, total.missing, total.extra, total.replica.outOfOrder, total.orderBreaks)
+	fmt.Printf("total primary_msgs=%d replica_msgs=%d matched_msgs=%d missing_msgs=%d extra_msgs=%d replica_order_breaks=%d\n",
+		total.primary.count, total.replica.count, total.matched, total.missing, total.extra, total.orderBreaks)
 	if total.ok() {
 		fmt.Println("verdict=ok")
 		return true
@@ -219,62 +222,58 @@ func tallyOf(seqs []int) tally {
 }
 
 // comparison holds the tallies of one stream in both vhosts and how the
-// replica copy differs from the primary. Missing and extra count distinct
-// seqs. An order break is a replica seq that the primary received before the
-// replica seq preceding it.
+// replica copy differs from the primary. Every count is a number of messages.
+// A matched replica message pairs with a primary message, in primary order.
+// Missing is the number of primary messages left without a pair. An order
+// break is a replica message whose seq the primary has only at positions
+// before the latest pair. Extra is a replica message whose seq the primary
+// never had.
 type comparison struct {
-	primary, replica            tally
-	missing, extra, orderBreaks int
+	primary, replica                     tally
+	matched, missing, extra, orderBreaks int
 }
 
-// compareStreams compares the seqs one stream delivered to the replica with
-// the seqs it delivered to the primary.
+// compareStreams pairs the replica messages of one stream with its primary
+// messages. Each replica message takes the earliest primary message with the
+// same seq after the latest pair. The earliest one leaves the most primary
+// messages for the replica messages that follow.
 func compareStreams(primary, replica []int) comparison {
 	c := comparison{primary: tallyOf(primary), replica: tallyOf(replica)}
 
-	position := make(map[int]int, len(primary))
+	positions := make(map[int][]int, len(primary))
 	for i, seq := range primary {
-		if _, ok := position[seq]; !ok {
-			position[seq] = i
-		}
+		positions[seq] = append(positions[seq], i)
 	}
 
-	inReplica := make(map[int]bool, len(replica))
-	last := -1
+	next := 0
 	for _, seq := range replica {
-		if inReplica[seq] {
-			continue
-		}
-		inReplica[seq] = true
-		pos, ok := position[seq]
+		at, ok := positions[seq]
 		if !ok {
 			c.extra++
 			continue
 		}
-		if pos < last {
+		k, _ := slices.BinarySearch(at, next)
+		if k == len(at) {
 			c.orderBreaks++
 			continue
 		}
-		last = pos
+		c.matched++
+		next = at[k] + 1
 	}
-	for seq := range position {
-		if !inReplica[seq] {
-			c.missing++
-		}
-	}
+	c.missing = len(primary) - c.matched
 	return c
 }
 
-// ok reports whether the replica kept the primary order and held nothing the
-// primary lacks. Missing messages are allowed.
+// ok reports whether the replica stream is the primary stream in the same
+// order with some messages left out. Missing messages are allowed.
 func (c comparison) ok() bool {
-	return c.replica.outOfOrder == 0 && c.extra == 0
+	return c.orderBreaks == 0 && c.extra == 0
 }
 
 func (c *comparison) add(o comparison) {
 	c.primary.count += o.primary.count
 	c.replica.count += o.replica.count
-	c.replica.outOfOrder += o.replica.outOfOrder
+	c.matched += o.matched
 	c.missing += o.missing
 	c.extra += o.extra
 	c.orderBreaks += o.orderBreaks
