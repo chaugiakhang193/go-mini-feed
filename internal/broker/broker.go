@@ -21,7 +21,8 @@ type Broker interface {
 	// DeclareExchange creates a durable topic exchange, or checks that one
 	// with the same name and type exists.
 	DeclareExchange(ctx context.Context, name string) error
-	// Publish sends e. Body is only read, and the caller may share it.
+	// Publish sends e. Body is only read. An implementation may keep Body
+	// after Publish returns, and the caller must not change it afterwards.
 	Publish(ctx context.Context, e Envelope) error
 	// Close releases the connection. It is safe to call more than once.
 	Close() error
