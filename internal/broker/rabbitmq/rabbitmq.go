@@ -362,7 +362,8 @@ func (c *Client) abort() {
 
 // Close closes the connection and ends reconnection. Publish returns
 // amqp.ErrClosed afterwards. A connection the broker or the network already
-// closed counts as closed. Calling Close again does nothing.
+// closed counts as closed, and so does a connection that a cancelled context
+// already cut. Calling Close again does nothing.
 //
 // Close waits closeTimeout for the broker to confirm the close. A broker that
 // has not answered by then has its TCP connection closed, and Close returns
@@ -382,7 +383,11 @@ func (c *Client) Close() error {
 	if timedOut && err != nil {
 		return fmt.Errorf("broker did not confirm the close within %s: %w", closeTimeout, err)
 	}
-	if errors.Is(err, amqp.ErrClosed) {
+	// Only abort closes the TCP connection. The timer case has returned above.
+	// Here net.ErrClosed means a cancelled context cut the connection. The
+	// library shuts that connection down on a goroutine of its own. Close can
+	// run before that goroutine finishes.
+	if errors.Is(err, amqp.ErrClosed) || errors.Is(err, net.ErrClosed) {
 		return nil
 	}
 	return err

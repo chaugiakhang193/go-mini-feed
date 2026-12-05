@@ -139,6 +139,15 @@ func TestCloseTreatsAClosedConnectionAsClosed(t *testing.T) {
 	assert.ErrorIs(t, clientOn(&fakeChannel{}, &fakeConn{err: other}).Close(), other)
 }
 
+// A cancelled context closes the TCP connection, and the library shuts the
+// connection down on a goroutine of its own. A Close that runs before that
+// goroutine writes connection.close to the closed socket.
+func TestCloseTreatsAConnectionCutByTheContextAsClosed(t *testing.T) {
+	cut := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}
+
+	assert.NoError(t, clientOn(&fakeChannel{}, &fakeConn{err: cut}).Close())
+}
+
 func TestCloseTwiceClosesTheConnectionOnce(t *testing.T) {
 	conn := &fakeConn{}
 	c := clientOn(&fakeChannel{}, conn)
