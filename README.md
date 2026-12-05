@@ -50,7 +50,7 @@ Exchange simulator (feed-sim)
 │        │                               (a full log queue drops the line)
 │        │                             → label with the group's exchange and routing key from the config
 │        │                             → never parse the FIX payload
-│        ▼ blocking send: when the channel is full the listener waits, stops reading, and the kernel drops packets
+│        ▼ send without waiting: when the channel is full the listener drops the packet and counts it per group
 │  shared channel  (bounded, 10,000 messages)
 │        ▼
 │  publisher goroutine  (exactly one: publishes in the order messages were enqueued)
@@ -109,8 +109,9 @@ Downstream consumers declare their own queues and bind the routing keys they nee
 
 - **One publisher per gateway.** All listeners share one bounded channel read by a single goroutine, so messages
   are published in the order they were enqueued. That is not a promise about arrival order across groups:
-  listeners race each other to enqueue. The channel is bounded on purpose: when it is full, listeners block instead of
-  growing memory without limit, and packets the kernel cannot buffer are lost — a trade-off the project measures.
+  listeners race each other to enqueue. The channel is bounded on purpose: when it is full, a listener drops the new
+  packet and counts it instead of growing memory without limit. A listener that blocked would leave the loss to the
+  kernel, where the gateway cannot count it. `labs/backpressure` measures both.
 - **Partition by instrument.** Messages about one instrument must be handled in order (a security definition before
   its prices), while different instruments can run in parallel. Hashing the security ID to a fixed partition gives
   both, the same way keyed partitions work in Kafka. Adding workers to one partition would break the ordering.
@@ -199,11 +200,17 @@ and routing key of its group. The management UI shows the queued messages (`http
 messages).
 
 A publish that fails closes the connection, connects again after 200 ms (doubling up to 5 s), declares the exchanges
-again and sends the same message, until it goes through. The gateway logs one `WARN op=publish_failed` when the
-outage starts and one `op=broker_reconnected` with the number of attempts when it ends. While the broker is down the
-channel between the listeners and the publisher fills up, and the listeners wait. Publishing uses neither confirms
-nor persistent messages: a publish that returns means the bytes were written to the socket, not that a queue holds
-the message (see [publisher confirms](https://www.rabbitmq.com/docs/confirms)).
+again and sends the same message, until it goes through. The gateway logs one `WARN op=publish_failed` when the outage
+starts and one `op=broker_reconnected` with the number of attempts when it ends. While the broker is down the channel
+between the listeners and the publisher (`gateway.queue_size`) fills up. A listener never waits for room in it. It
+drops the packet and counts it per group. The raw log of the group still gets the packet. The publisher reads the
+counts every 10 s between publishes. The first drop of a group is then logged as `WARN op=queue_full group=...
+dropped=...`, and `op=packets` and `op=gateway_stopped` end with the total `dropped`. During an outage the publisher
+waits inside a publish, so the warning follows `op=broker_reconnected`. A listener that waited would stop reading its
+socket, and the kernel would drop the packets that no longer fit in the receive buffer without the gateway counting
+them (`labs/backpressure` measures both). Publishing uses neither confirms nor persistent messages: a publish that
+returns means the bytes were written to the socket, not that a queue holds the message (see [publisher
+confirms](https://www.rabbitmq.com/docs/confirms)).
 
 With `multiplexer.enabled: true` the gateway also connects to every vhost under `multiplexer.replicas`, under the
 connection name `feed-gateway-replica`. A replica that cannot be reached at start-up stops the start-up like the

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,6 +42,7 @@ type Listener struct {
 	conn     reader
 	deadline time.Duration
 	rec      Recorder
+	dropped  atomic.Uint64
 }
 
 // NewListener returns a listener for group that reads from conn. Each Read
@@ -55,18 +57,24 @@ func (l *Listener) Group() string {
 	return l.group
 }
 
+// Dropped returns the number of datagrams Run dropped because out was full.
+func (l *Listener) Dropped() uint64 {
+	return l.dropped.Load()
+}
+
 // Run sends every datagram to out until ctx ends or the socket is closed, and
 // then returns nil. Any other socket error is returned. A socket that fails
-// once usually keeps failing. A full out blocks Run until out has room or ctx
-// ends. While Run waits, the kernel receive buffer holds the next datagrams. A
-// datagram read before ctx ends and not yet sent may be dropped. When out has
-// room and ctx is done at the same time, the select statement picks one of the
-// two cases at random.
+// once usually keeps failing.
+//
+// Run never waits for room in out. A datagram read while out is full is
+// dropped and counted by Dropped. The recorder still gets it. A listener that
+// waited would stop reading the socket. The kernel then drops the datagrams
+// that do not fit in the receive buffer, and nothing in the process counts
+// them.
 func (l *Listener) Run(ctx context.Context, out chan<- Packet) error {
 	buf := make([]byte, maxDatagram)
 	for {
-		// The context is checked before every read. When out has room and
-		// ctx is done, the select below picks either case at random.
+		// The context is checked before every read.
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -96,8 +104,8 @@ func (l *Listener) Run(ctx context.Context, out chan<- Packet) error {
 		}
 		select {
 		case out <- p:
-		case <-ctx.Done():
-			return nil
+		default:
+			l.dropped.Add(1)
 		}
 	}
 }

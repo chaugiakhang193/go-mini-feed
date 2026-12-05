@@ -115,9 +115,12 @@ type fakeSource struct {
 	declaredAtStart int
 	stopped         bool
 	broker          *fakeBroker
+	dropped         uint64
 }
 
 func (s *fakeSource) Group() string { return s.group }
+
+func (s *fakeSource) Dropped() uint64 { return s.dropped }
 
 func (s *fakeSource) Run(ctx context.Context, out chan<- multicast.Packet) error {
 	s.mu.Lock()
@@ -404,6 +407,37 @@ func TestRunLogsAnAbandonedPublishOnce(t *testing.T) {
 
 	assert.Equal(t, uint64(4), res.stats.Unpublished)
 	assert.Equal(t, 1, strings.Count(out.String(), "WARN op=publish_abandoned err=broker refused"))
+}
+
+func TestRunReportsDroppedPackets(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	b := newFakeBroker()
+	g := &fakeSource{group: "g", dropped: 7}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(map[string]Route{"g": {"ex", "k"}}), g)
+
+	require.Eventually(t, g.hasStarted, 3*time.Second, time.Millisecond)
+	cancel()
+	res := finish(t, done)
+
+	assert.Equal(t, map[string]uint64{"g": 7}, res.stats.Dropped)
+	assert.Regexp(t, `op=gateway_stopped .* dropped=7\n`, out.String())
+}
+
+func TestWarnFullLogsTheFirstDropOfEachGroupOnce(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	full := make(map[string]bool)
+
+	warnFull(full, map[string]uint64{"a": 0, "b": 3})
+	warnFull(full, map[string]uint64{"a": 2, "b": 9})
+
+	assert.Equal(t, 1, strings.Count(out.String(), "WARN op=queue_full group=b dropped=3"))
+	assert.Equal(t, 1, strings.Count(out.String(), "WARN op=queue_full group=a dropped=2"))
+	assert.Equal(t, 2, strings.Count(out.String(), "op=queue_full"))
 }
 
 func TestFormatCountsKeepsGroupsApartFromFixedKeys(t *testing.T) {

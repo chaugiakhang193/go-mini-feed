@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -173,6 +174,53 @@ func TestRunReturnsAReadErrorOfTheSocket(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "group price")
 	assert.Contains(t, err.Error(), "boom")
+}
+
+// scriptedReader returns its datagrams one per Read. Once they are gone,
+// every Read reports a deadline after a millisecond, like an idle socket.
+type scriptedReader struct {
+	mu        sync.Mutex
+	datagrams [][]byte
+}
+
+func (r *scriptedReader) Read(b []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.datagrams) == 0 {
+		time.Sleep(time.Millisecond)
+		return 0, os.ErrDeadlineExceeded
+	}
+	n := copy(b, r.datagrams[0])
+	r.datagrams = r.datagrams[1:]
+	return n, nil
+}
+
+func (r *scriptedReader) SetReadDeadline(time.Time) error { return nil }
+
+func (r *scriptedReader) remaining() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.datagrams)
+}
+
+func TestRunDropsWhenTheQueueIsFull(t *testing.T) {
+	r := &scriptedReader{datagrams: [][]byte{[]byte("p1"), []byte("p2"), []byte("p3")}}
+	rec := &fakeRecorder{}
+	l := NewListener("price", r, testDeadline, rec)
+	out := make(chan Packet, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := start(ctx, l, out)
+
+	require.Eventually(t, func() bool { return r.remaining() == 0 }, 2*time.Second, time.Millisecond,
+		"Run stopped reading while the queue was full")
+	cancel()
+	require.NoError(t, waitRun(t, done, 2*time.Second))
+
+	require.Len(t, out, 1)
+	assert.Equal(t, []byte("p1"), (<-out).Data)
+	assert.Equal(t, uint64(2), l.Dropped())
+	assert.Len(t, rec.recorded(), 3, "the recorder gets the dropped datagrams too")
 }
 
 // countingReader returns one byte from every Read and counts the calls.

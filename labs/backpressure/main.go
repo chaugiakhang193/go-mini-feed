@@ -193,6 +193,9 @@ func run(o options) (result, error) {
 	for _, n := range out.stats.Packets {
 		r.read += n
 	}
+	for _, n := range out.stats.Dropped {
+		r.appDropped += n
+	}
 	if r.published != out.stats.Published {
 		return result{}, fmt.Errorf("broker got %d packets, gateway reports %d published", r.published, out.stats.Published)
 	}
