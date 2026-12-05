@@ -74,6 +74,7 @@ type Client struct {
 	wait      func(ctx context.Context, d time.Duration) error
 	sess      *session
 	exchanges []string
+	vhost     string
 	closed    bool
 
 	// raw is the latest TCP connection. abort closes it.
@@ -101,7 +102,7 @@ func dialWith(ctx context.Context, cfg Config, netDial func(network, addr string
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{wait: sleep}
+	c := &Client{wait: sleep, vhost: cfg.VHost}
 	c.dial = func(ctx context.Context) (*session, error) {
 		return connect(ctx, cfg, uri, c.track(ctx, netDial))
 	}
@@ -215,8 +216,9 @@ func buildURL(cfg Config) (string, error) {
 // session. DeclareExchange then connects again the way Publish does, with the
 // remembered exchanges declared on the new session, and declares name once
 // more. A client left without a session by a cancelled reconnection connects
-// again the same way before the declaration. Any other error, such as a
-// refusal from the broker, is returned at once and the connection stays open.
+// again the same way before the declaration. Reconnection ends when ctx
+// ends or the broker refuses the reconnection or a remembered declaration.
+// A refusal during the declaration of name is returned immediately.
 func (c *Client) DeclareExchange(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -262,8 +264,9 @@ func declareTopic(ch channel, name string) error {
 // A publish error while ctx is alive ends the session. A channel can close
 // while its connection stays open, and Publish treats every error the same
 // way. It closes the connection, connects again, declares the exchanges again
-// and sends the same envelope. It repeats this until the message is sent or
-// ctx ends. A broker that stays down blocks Publish.
+// and sends the same envelope. It repeats this until the message is sent,
+// ctx ends or the broker refuses the reconnection or a remembered
+// declaration. A broker that stays down blocks Publish.
 //
 // A ctx that ends while Publish waits for the broker, or for room in the
 // socket, closes the TCP connection. Publish returns the error of ctx.
@@ -303,7 +306,8 @@ func (c *Client) dropSession() {
 }
 
 // reconnect waits, opens a new session and repeats with a longer wait until
-// one opens or ctx ends. The wait starts at minBackoff for every outage. The
+// one opens, ctx ends or the broker refuses the reconnection or a remembered
+// declaration. The wait starts at minBackoff for every outage. The
 // log line of the success counts the failed attempts. They are not logged one
 // by one.
 func (c *Client) reconnect(ctx context.Context) error {
@@ -316,10 +320,31 @@ func (c *Client) reconnect(ctx context.Context) error {
 		sess, err := c.open(ctx)
 		if err == nil {
 			c.sess = sess
-			log.Printf("op=broker_reconnected attempts=%d outage_ms=%d", attempts, time.Since(started).Milliseconds())
+			log.Printf("op=broker_reconnected attempts=%d outage_ms=%d vhost=%s", attempts, time.Since(started).Milliseconds(), c.vhost)
 			return nil
 		}
+		if refused(err) {
+			return fmt.Errorf("reconnect vhost %s: %w", c.vhost, err)
+		}
 		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+// refused reports whether err carries an AMQP code that a retry with the
+// same parameters cannot clear. These are access refused (403, also the code
+// of amqp.ErrCredentials and amqp.ErrVhost), not found (404), precondition
+// failed (406) and not allowed (530). The list follows the retry notes on
+// (*Error).Temporary in amqp091-go v1.15.0.
+func refused(err error) bool {
+	var amqpErr *amqp.Error
+	if !errors.As(err, &amqpErr) {
+		return false
+	}
+	switch amqpErr.Code {
+	case amqp.AccessRefused, amqp.NotFound, amqp.PreconditionFailed, amqp.NotAllowed:
+		return true
+	default:
+		return false
 	}
 }
 

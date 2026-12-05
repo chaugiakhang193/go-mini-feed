@@ -174,3 +174,47 @@ func TestIntegrationDeclareExchangeSurvivesADroppedConnection(t *testing.T) {
 	require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_declare_reconnect", RoutingKey: "all", Body: []byte("m1")}))
 	waitForDepth(t, ch, "it_declare_reconnect_q", 1)
 }
+
+func TestIntegrationReconnectReportsARefusal(t *testing.T) {
+	cfg := requireBroker(t)
+	ctx := context.Background()
+	var conns []net.Conn
+	netDial := func(network, addr string) (net.Conn, error) {
+		conn, err := amqp.DefaultDial(5*time.Second)(network, addr)
+		if err == nil {
+			conns = append(conns, conn)
+		}
+		return conn, err
+	}
+	client, err := dialWith(ctx, cfg, netDial)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	exchange := "it_refused_redeclaration"
+	require.NoError(t, client.DeclareExchange(ctx, exchange))
+	uri, err := buildURL(cfg)
+	require.NoError(t, err)
+	admin, err := amqp.Dial(uri)
+	require.NoError(t, err)
+	t.Cleanup(func() { admin.Close() })
+	ch, err := admin.Channel()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, ch.ExchangeDelete(exchange, false, false)) })
+	require.NoError(t, ch.ExchangeDelete(exchange, false, false))
+	require.NoError(t, ch.ExchangeDeclare(exchange, "direct", true, false, false, false, nil))
+
+	require.Len(t, conns, 1)
+	require.NoError(t, conns[0].Close())
+	require.Eventually(t, client.sess.conn.(*amqp.Connection).IsClosed, 5*time.Second, 10*time.Millisecond)
+	declareCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	started := time.Now()
+
+	err = client.DeclareExchange(declareCtx, "it_after_refusal")
+
+	var refusal *amqp.Error
+	if assert.ErrorAs(t, err, &refusal) {
+		assert.Equal(t, amqp.PreconditionFailed, refusal.Code)
+	}
+	assert.Less(t, time.Since(started), 2*time.Second)
+	assert.Len(t, conns, 2, "one connection before the cut and one after")
+}
