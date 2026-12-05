@@ -1,11 +1,11 @@
-// Package config loads the two configuration layers of the feed binaries:
+// Package config loads the two configuration sources of the feed binaries:
 // YAML files describe the structure (groups, exchanges, sizes) and the
 // environment supplies deployment values (hosts, credentials, NIC address).
 package config
 
 import "time"
 
-// App is the structure layer shared by the gateway and the processor.
+// App is the structure file shared by the gateway and the processor.
 type App struct {
 	RabbitMQ    RabbitMQ    `yaml:"rabbitmq"`
 	Multiplexer Multiplexer `yaml:"multiplexer"`
@@ -85,7 +85,7 @@ func (g Group) RawLogEnabled() bool {
 	return g.RawLog != nil && *g.RawLog
 }
 
-// Env is the environment layer. Password fields must never be printed as is.
+// Env is the environment configuration. Password fields must never be printed as is.
 type Env struct {
 	RabbitMQHost     string
 	RabbitMQPort     int

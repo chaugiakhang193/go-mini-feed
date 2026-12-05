@@ -172,28 +172,44 @@ func TestSlowReplicaDoesNotBlockThePrimary(t *testing.T) {
 	primary := &fakeBroker{}
 	replica := &fakeBroker{release: make(chan struct{})}
 	m := New(primary, one(replica), Config{QueueSize: 4})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(replica.release) }) }
 
-	start := time.Now()
 	published := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		var err error
 		for i := range 10 {
 			err = errors.Join(err, m.Publish(context.Background(), envelope("x", strconv.Itoa(i))))
 		}
 		published <- err
 	}()
+	// On failure the publishing goroutine may still be inside Publish. The
+	// cleanup releases the replica, waits for that goroutine and only then
+	// closes the multiplexer.
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		m.Close()
+	})
+
+	// Nothing releases the replica before the 10 publishes return. They can
+	// only return while the replica worker is held.
 	select {
 	case err := <-published:
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		close(replica.release)
 		require.FailNow(t, "Publish is blocked by the stuck replica")
 	}
-	took := time.Since(start)
-	close(replica.release)
+	_, heldBodies, _ := replica.snapshot()
+	assert.Empty(t, heldBodies, "the replica is still held when the publishes return")
+	release()
 	require.NoError(t, closeWithin(t, m, 5*time.Second))
 
-	assert.Less(t, took, 100*time.Millisecond, "10 publishes with a stuck replica")
 	_, primaryBodies, _ := primary.snapshot()
 	assert.Len(t, primaryBodies, 10)
 	s := stats(t, m)

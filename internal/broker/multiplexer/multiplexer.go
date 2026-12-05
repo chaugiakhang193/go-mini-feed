@@ -58,8 +58,8 @@ type Config struct {
 
 // ReplicaStats counts what happened to the messages queued for one replica.
 // Sent went through. Dropped did not fit in the queue, or were still queued
-// when Close gave up on the drain. Skipped arrived while the breaker was open.
-// Failed got an error from the replica.
+// when Close gave up on the drain. Skipped were taken from the queue by the
+// worker while the breaker was open. Failed got an error from the replica.
 type ReplicaStats struct {
 	Name    string
 	Sent    uint64

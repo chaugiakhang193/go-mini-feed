@@ -12,7 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// LoadApp reads and validates the structure layer.
+// LoadApp reads and validates the structure file.
 func LoadApp(path string) (*App, error) {
 	var app App
 	if err := decodeFile(path, &app); err != nil {

@@ -179,13 +179,16 @@ make up
 make gateway                                          # first terminal; Ctrl+C stops it
 ```
 
-In a second terminal, once the gateway logs `op=broker_connected`, bind a queue to the exchange it declared, then
-start the simulator:
+In a second terminal, declare the exchange, bind a queue to it, then start the simulator. The exchange is declared
+the way the gateway declares it (durable topic). A second declaration with the same settings changes nothing, and
+this step may run before or after the gateway declares the exchange. `-f` makes `curl` exit with an error on an HTTP error
+status such as 404, and `&&` stops at the first failed step:
 
 ```bash
-A='curl -s -u lab:lab -H content-type:application/json'; B=http://localhost:15673/api
-$A -X PUT $B/queues/%2Flab/LAB_demo_all_messages -d '{"durable":true}'
-$A -X POST $B/bindings/%2Flab/e/demo_all_raw/q/LAB_demo_all_messages -d '{"routing_key":"#"}'
+A='curl -sSf -u lab:lab -H content-type:application/json'; B=http://localhost:15673/api
+$A -X PUT $B/exchanges/%2Flab/demo_all_raw -d '{"type":"topic","durable":true}' &&
+$A -X PUT $B/queues/%2Flab/LAB_demo_all_messages -d '{"durable":true}' &&
+$A -X POST $B/bindings/%2Flab/e/demo_all_raw/q/LAB_demo_all_messages -d '{"routing_key":"#"}' &&
 go run ./cmd/feed-sim -scenario stream -rate 50 -count 100
 ```
 
@@ -216,8 +219,8 @@ the replicas get at most 2 s more to publish what is queued, and each logs one `
 
 On Ctrl+C the listeners stop first and the publisher then sends what is still queued, for at most 3 seconds. A
 broker that is down keeps the retries going until that limit. The packets still queued then are not sent, and
-`op=gateway_stopped` counts them in `unpublished` next to `published`. A second Ctrl+C stops the process at once,
-without the drain. A broker that does not confirm the close of the connection is logged as
+`op=gateway_stopped` counts them in `unpublished` next to `published`. A Ctrl+C or SIGTERM that arrives after
+shutdown has begun stops the process at once, without the drain. A broker that does not confirm the close of the connection is logged as
 `WARN op=broker_close_failed`, and the gateway still exits with status 0.
 
 It joins every group on the interface that owns `SERVER_IP_ADDRESS` (empty: the kernel picks one from its routing
@@ -242,7 +245,9 @@ The gateway keeps running with the smaller buffer; a burst larger than the grant
 
 Each program under `labs/rabbitmq/` tests one broker behaviour and prints what it measured. They need the local
 stack (`make up`) and use only `lab_*` exchanges and queues on vhost `/lab`. Every run that builds an experiment
-deletes those objects and declares them again first. The results below are from RabbitMQ 4.3.6.
+deletes those objects and declares them again first. `replicaaudit` is the exception. It uses the queue
+`LAB_replica_audit` bound to the raw exchange in both `/lab` and `/lab-replica` (the vhosts of
+`configs/config.yaml`). The results below are from RabbitMQ 4.3.6.
 
 ```bash
 go run ./labs/rabbitmq/unroutable
@@ -259,6 +264,10 @@ go run ./labs/rabbitmq/keyorder -phase audit
 go run ./labs/rabbitmq/durability -phase publish
 docker compose -f deployments/docker-compose.yml restart rabbitmq
 go run ./labs/rabbitmq/durability -phase count
+
+# replicaaudit binds its queue in both vhosts, then audits a gateway run with multiplexer.enabled
+go run ./labs/rabbitmq/replicaaudit -phase setup
+go run ./labs/rabbitmq/replicaaudit -phase audit
 ```
 
 | Lab | Result |
@@ -268,6 +277,7 @@ go run ./labs/rabbitmq/durability -phase count
 | `durability` | In a durable classic queue the transient messages are gone after the restart and the persistent ones remain. A quorum queue keeps both. |
 | `retrylimit` | A consumer can stop retrying by counting rejections in the `x-death` header. A quorum queue with `x-delivery-limit` dead-letters a message returned with `basic.reject`, but keeps redelivering one returned with `basic.nack`. |
 | `keyorder` | 2000 messages over 4 keys. With 4 lanes (one worker each, the lane chosen by FNV-1a of the key) every key keeps its order. 60 lanes take the same time, since only 4 of them get work. One lane holding 1000 deliveries overflows, the requeued deliveries come back behind newer ones, and 950 to 964 results arrive out of order (the count varies by run). One goroutine per message is several times faster and puts most results out of order. |
+| `replicaaudit` | 6170 packets with the replica vhost closed for about 10 s in the middle. The replica gets 4120 of them, the gateway counts the other 2050 as skipped or failed, and every message the replica holds is in primary order with none extra (`verdict=ok`). |
 
 Background reading: RabbitMQ's guides on [publishers](https://www.rabbitmq.com/docs/publishers),
 [confirms](https://www.rabbitmq.com/docs/confirms), [dead lettering](https://www.rabbitmq.com/docs/dlx) and

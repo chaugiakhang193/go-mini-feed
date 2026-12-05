@@ -43,7 +43,7 @@ const replicaConnectionName = "feed-gateway-replica"
 const drainTimeout = 3 * time.Second
 
 func main() {
-	configPath := flag.String("config", "configs/config.yaml", "application config (structure layer)")
+	configPath := flag.String("config", "configs/config.yaml", "application config (structure file)")
 	multicastPath := flag.String("multicast", "configs/multicast/demo.yaml", "multicast group file; its name is the market type")
 	envFile := flag.String("env-file", ".env", "optional dotenv file loaded into the environment")
 	printOnly := flag.Bool("print-config", false, "print the resolved configuration and exit")

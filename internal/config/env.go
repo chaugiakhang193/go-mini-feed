@@ -8,7 +8,7 @@ import (
 	"strconv"
 )
 
-// LoadEnv reads the environment layer from the process environment.
+// LoadEnv reads the environment configuration from the process environment.
 // Loading a .env file into the environment is the caller's job (cmd/*).
 func LoadEnv() (*Env, error) {
 	var errs []error
