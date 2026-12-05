@@ -111,7 +111,8 @@ func main() {
 		replicas, err := dialReplicas(ctx, env, app.Multiplexer.Replicas)
 		if err != nil {
 			client.Close()
-			log.Fatal(err)
+			log.Fatalf("op=broker_connect_failed host=%s port=%d role=replica err=%v",
+				env.RabbitMQHost, env.RabbitMQPort, err)
 		}
 		b = multiplexer.New(client, replicas, multiplexer.Config{QueueSize: app.Multiplexer.QueueSize})
 	}
@@ -165,8 +166,7 @@ func dialReplicas(ctx context.Context, env *config.Env, cfgs []config.Replica) (
 			for _, open := range replicas {
 				open.Broker.Close()
 			}
-			return nil, fmt.Errorf("op=broker_connect_failed host=%s port=%d vhost=%s role=replica err=%w",
-				env.RabbitMQHost, env.RabbitMQPort, r.VHost, err)
+			return nil, fmt.Errorf("replica vhost %s: %w", r.VHost, err)
 		}
 		log.Printf("op=broker_connected host=%s port=%d vhost=%s name=%s role=replica",
 			env.RabbitMQHost, env.RabbitMQPort, r.VHost, replicaConnectionName)

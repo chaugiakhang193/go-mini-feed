@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -47,6 +48,20 @@ func TestMask(t *testing.T) {
 	assert.Equal(t, "(empty)", mask(""))
 	assert.Equal(t, "******", mask("x"))
 	assert.Equal(t, "******", mask("a much longer secret"))
+}
+
+func TestDialReplicasReturnsAnErrorWithoutLogKeys(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	env := &config.Env{RabbitMQHost: "127.0.0.1", RabbitMQPort: port, RabbitMQUser: "lab", RabbitMQPassword: "lab"}
+
+	_, err = dialReplicas(context.Background(), env, []config.Replica{{VHost: "/lab-replica"}})
+
+	require.Error(t, err)
+	assert.True(t, strings.HasPrefix(err.Error(), "replica vhost /lab-replica: "), err.Error())
+	assert.NotContains(t, err.Error(), "op=")
 }
 
 func TestRoutesFollowTheGroupFile(t *testing.T) {

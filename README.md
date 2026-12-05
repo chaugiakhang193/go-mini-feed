@@ -219,8 +219,9 @@ the replicas get at most 2 s more to publish what is queued, and each logs one `
 
 On Ctrl+C the listeners stop first and the publisher then sends what is still queued, for at most 3 seconds. A
 broker that is down keeps the retries going until that limit. The packets still queued then are not sent, and
-`op=gateway_stopped` counts them in `unpublished` next to `published`. A Ctrl+C or SIGTERM that arrives after
-shutdown has begun stops the process at once, without the drain. A broker that does not confirm the close of the connection is logged as
+`op=gateway_stopped` counts them in `unpublished` next to `published`. Once shutdown has begun, the gateway restores
+the default handlers for Ctrl+C and SIGTERM on a goroutine of its own. A signal that arrives after that stops the
+process at once, without the drain. A broker that does not confirm the close of the connection is logged as
 `WARN op=broker_close_failed`, and the gateway still exits with status 0.
 
 It joins every group on the interface that owns `SERVER_IP_ADDRESS` (empty: the kernel picks one from its routing
