@@ -307,6 +307,30 @@ Each group has its own reader goroutine. The readers copy their datagrams into o
 a single goroutine prints from it, so lines of different groups never interleave. `-count N` exits after N packets and
 `-transport unicast` listens on `127.0.0.1` instead of joining the groups (use the same flag on `feed-sim`).
 
+`labs/backpressure` needs no stack. It runs the listener and the publisher of the gateway against a broker stand-in
+that takes `-delay` for every publish, feeds them over a UDP socket on `127.0.0.1`, and prints one
+`op=backpressure_result` line that accounts for every datagram it sent:
+
+```bash
+go run ./labs/backpressure -scenario slow
+go run ./labs/backpressure -scenario stop -drain 0
+go run ./labs/backpressure -scenario stop -drain 3s
+```
+
+`slow` sends `-count` datagrams at `-rate` per second (10000 at 2000/s) to a publisher that manages about 1000 per
+second, waits 1 s and stops the gateway. `stop` keeps sending and stops the gateway after `-stop-after` (2 s), when the
+queue is full. With `-drain 0` the publisher is cancelled together with the listeners. That is the shape of a shutdown
+whose drain runs on the cancelled context. `-drain 3s` gives the publisher the separate, bounded drain the gateway
+uses.
+
+The line counts `sent`, `read` (packets that reached the publisher), `published`, `unpublished` (left in the queue at
+the stop), `app_dropped` (dropped by the gateway), `kernel_dropped` (the `drops` column of `/proc/net/udp`, Linux
+only), `unread` (still in the socket buffer at the stop) and `held` (read by the listener but neither queued nor
+counted). `gaps` counts the sequence numbers missing from what the broker got. `balanced=true` means that `sent`
+equals published + unpublished + app_dropped + kernel_dropped + unread. The receive buffer is small on purpose
+(`-rcvbuf 65536`, which Linux doubles, see `SO_RCVBUF` in socket(7)). A reader that stalls overflows it in a fraction
+of a second.
+
 ## Layout
 
 ```
@@ -323,6 +347,7 @@ internal/sim/              synthetic market: instruments, packets, order books, 
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder
 labs/mcastdump/            prints the datagrams of the multicast groups as they arrive
+labs/backpressure/         packet loss behind a slow publisher and at shutdown, without a broker
 configs/                   config.yaml and one multicast file per market
 deployments/               docker-compose and RabbitMQ definitions
 Makefile                   make help lists every target
