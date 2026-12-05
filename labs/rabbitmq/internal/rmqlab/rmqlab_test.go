@@ -9,7 +9,7 @@ import (
 )
 
 func TestBuildURL(t *testing.T) {
-	uri, err := buildURL("localhost", 5673, "lab", "p@ss/word")
+	uri, err := buildURL("localhost", 5673, "lab", "p@ss/word", Vhost)
 	require.NoError(t, err)
 	assert.Equal(t, "amqp://lab:p%40ss%2Fword@localhost:5673/%2Flab", uri)
 
@@ -19,10 +19,16 @@ func TestBuildURL(t *testing.T) {
 	assert.Equal(t, "p@ss/word", password)
 }
 
+func TestBuildURLUsesTheGivenVhost(t *testing.T) {
+	uri, err := buildURL("localhost", 5673, "lab", "lab", "/lab-replica")
+	require.NoError(t, err)
+	assert.Equal(t, "amqp://lab:lab@localhost:5673/%2Flab-replica", uri)
+}
+
 func TestBuildURLErrorHidesPassword(t *testing.T) {
 	const password = "synthetic-secret"
 
-	_, err := buildURL("bad%host", 5673, "lab", password)
+	_, err := buildURL("bad%host", 5673, "lab", password, Vhost)
 
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), password)

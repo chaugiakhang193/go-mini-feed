@@ -17,9 +17,14 @@ import (
 // Vhost is the virtual host every lab runs in.
 const Vhost = "/lab"
 
-// Dial loads .env when present, reads the RabbitMQ settings from the
-// environment and opens a connection to Vhost.
+// Dial opens a connection to Vhost with DialVhost.
 func Dial() (*amqp.Connection, error) {
+	return DialVhost(Vhost)
+}
+
+// DialVhost loads .env when present, reads the RabbitMQ settings from the
+// environment and opens a connection to vhost.
+func DialVhost(vhost string) (*amqp.Connection, error) {
 	if err := godotenv.Load(); err != nil {
 		log.Printf("no .env file, using the process environment: %v", err)
 	}
@@ -27,7 +32,7 @@ func Dial() (*amqp.Connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	uri, err := buildURL(env.RabbitMQHost, env.RabbitMQPort, env.RabbitMQUser, env.RabbitMQPassword)
+	uri, err := buildURL(env.RabbitMQHost, env.RabbitMQPort, env.RabbitMQUser, env.RabbitMQPassword, vhost)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +43,7 @@ func Dial() (*amqp.Connection, error) {
 	return conn, nil
 }
 
-// buildURL returns the AMQP URL for Vhost.
+// buildURL returns the AMQP URL for vhost.
 //
 // The leading slash belongs to the vhost name and has to be escaped.
 // "amqp://host/lab" is vhost "lab"; "amqp://host/%2Flab" is vhost "/lab".
@@ -46,9 +51,9 @@ func Dial() (*amqp.Connection, error) {
 // A parse error from net/url quotes the whole URL, password included.
 // buildURL parses the URL before amqp.Dial gets it and reports a bad one by
 // host and port only.
-func buildURL(host string, port int, user, password string) (string, error) {
+func buildURL(host string, port int, user, password, vhost string) (string, error) {
 	userinfo := url.UserPassword(user, password)
-	uri := fmt.Sprintf("amqp://%s@%s:%d/%s", userinfo.String(), host, port, url.PathEscape(Vhost))
+	uri := fmt.Sprintf("amqp://%s@%s:%d/%s", userinfo.String(), host, port, url.PathEscape(vhost))
 	if _, err := url.Parse(uri); err != nil {
 		return "", fmt.Errorf("RABBITMQ_HOST %q and RABBITMQ_PORT %d do not form a valid URL", host, port)
 	}
