@@ -82,8 +82,8 @@ func Run(ctx context.Context, b broker.Broker, cfg Config, sources []Source) (St
 	out := make(chan multicast.Packet, cfg.QueueSize)
 	pubCtx, pubCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer pubCancel()
-	published := make(chan Stats, 1)
-	go func() { published <- publish(pubCtx, b, cfg.Routes, groups, out) }()
+	publisherDone := make(chan Stats, 1)
+	go func() { publisherDone <- publish(pubCtx, b, cfg.Routes, groups, out) }()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -105,7 +105,7 @@ func Run(ctx context.Context, b broker.Broker, cfg Config, sources []Source) (St
 	wg.Wait()
 	close(out)
 	drain := time.AfterFunc(cfg.DrainTimeout, pubCancel)
-	stats := <-published
+	stats := <-publisherDone
 	drain.Stop()
 	pubCancel()
 	log.Printf("op=gateway_stopped %s published=%d unpublished=%d stop_ms=%d",

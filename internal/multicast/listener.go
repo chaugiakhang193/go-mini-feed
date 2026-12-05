@@ -59,7 +59,9 @@ func (l *Listener) Group() string {
 // then returns nil. Any other socket error is returned. A socket that fails
 // once usually keeps failing. A full out blocks Run until out has room or ctx
 // ends. While Run waits, the kernel receive buffer holds the next datagrams. A
-// datagram read before ctx ends and not yet sent is dropped.
+// datagram read before ctx ends and not yet sent may be dropped. When out has
+// room and ctx is done at the same time, the select statement picks one of the
+// two cases at random.
 func (l *Listener) Run(ctx context.Context, out chan<- Packet) error {
 	buf := make([]byte, maxDatagram)
 	for {

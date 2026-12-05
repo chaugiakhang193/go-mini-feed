@@ -307,7 +307,22 @@ func TestCancelUnblocksPublish(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			progress := make(chan struct{}, 1)
-			go publishUntilError(ctx, c, done, progress)
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				publishUntilError(ctx, c, done, progress)
+			}()
+			// Cleanups run last to first. This one runs before c.Close, so the
+			// publishing goroutine has stopped using c when it closes.
+			t.Cleanup(func() {
+				cancel()
+				srv.release()
+				select {
+				case <-finished:
+				case <-time.After(5 * time.Second):
+					t.Error("the publishing goroutine is still running 5 s after the release")
+				}
+			})
 			if tc.blockedWrite {
 				waitForBlockedWrite(t, progress)
 			} else {
@@ -421,7 +436,10 @@ func TestCloseGivesUpAfterTheTimeout(t *testing.T) {
 			case closeErr = <-done:
 			case <-limit.C:
 				srv.release()
-				<-done
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+				}
 				t.Fatal("Close is still blocked 8 s after the call")
 			}
 			took := time.Since(started)

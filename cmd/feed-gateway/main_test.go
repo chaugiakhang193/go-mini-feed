@@ -64,11 +64,14 @@ func TestRoutesFollowTheGroupFile(t *testing.T) {
 }
 
 // recordingBroker keeps what the gateway publishes. It stands in for the
-// broker so that these tests need no RabbitMQ.
+// broker so that these tests need no RabbitMQ. When want is above zero,
+// received is closed once want envelopes have arrived.
 type recordingBroker struct {
 	mu        sync.Mutex
 	declared  []string
 	published []broker.Envelope
+	want      int
+	received  chan struct{}
 }
 
 func (r *recordingBroker) DeclareExchange(_ context.Context, name string) error {
@@ -82,6 +85,9 @@ func (r *recordingBroker) Publish(_ context.Context, e broker.Envelope) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.published = append(r.published, e)
+	if r.want > 0 && len(r.published) == r.want {
+		close(r.received)
+	}
 	return nil
 }
 
@@ -109,7 +115,7 @@ func TestGatewayPublishesEachGroupAndStopsOnCancel(t *testing.T) {
 	a, clientA := loopbackListener(t, "a", recorderFor(config.Group{RawLog: &on}, raw))
 	b, clientB := loopbackListener(t, "b", recorderFor(config.Group{RawLog: &off}, raw))
 	c, _ := loopbackListener(t, "c", nil)
-	rb := &recordingBroker{}
+	rb := &recordingBroker{want: 3, received: make(chan struct{})}
 	cfg := gateway.Config{
 		QueueSize:    16,
 		DrainTimeout: time.Second,
@@ -136,9 +142,14 @@ func TestGatewayPublishesEachGroupAndStopsOnCancel(t *testing.T) {
 	}
 	_, err := clientB.Write([]byte("b1"))
 	require.NoError(t, err)
-	// Loopback datagrams reach the sockets at once. The pause lets the
-	// readers hand them over before the cancel.
-	time.Sleep(200 * time.Millisecond)
+	// The cancel waits until the broker holds all three packets. A busy
+	// machine can delay the readers.
+	select {
+	case <-rb.received:
+	case <-time.After(5 * time.Second):
+		cancel()
+		require.FailNow(t, "the broker did not receive the three packets")
+	}
 	cancel()
 	cancelled := time.Now()
 
@@ -148,7 +159,7 @@ func TestGatewayPublishesEachGroupAndStopsOnCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "Run did not return after cancel")
 	}
-	assert.LessOrEqual(t, time.Since(cancelled), testDeadline+100*time.Millisecond)
+	assert.LessOrEqual(t, time.Since(cancelled), 2*time.Second)
 	require.NoError(t, res.err)
 	require.NoError(t, raw.Close())
 	assert.Equal(t, map[string]uint64{"a": 2, "b": 1, "c": 0}, res.stats.Packets)

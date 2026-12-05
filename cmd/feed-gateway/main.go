@@ -68,8 +68,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// Restore the default signal handlers when shutdown begins.
-	// A second signal terminates the process without waiting for the drain.
+	// Restore the default signal handlers when shutdown begins. AfterFunc runs
+	// stop on a goroutine of its own. A signal that arrives after the default
+	// handlers are back terminates the process at once, without the drain.
 	context.AfterFunc(ctx, stop)
 
 	ifi, err := multicast.FindInterface(env.ServerIPAddress)

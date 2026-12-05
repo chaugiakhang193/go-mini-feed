@@ -122,8 +122,12 @@ func TestIntegrationPublishSurvivesADroppedConnection(t *testing.T) {
 	require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_reconnect", RoutingKey: "all", Body: []byte("m1")}))
 	require.Len(t, conns, 1)
 	require.NoError(t, conns[0].Close())
+	// A reconnection that keeps failing would retry forever. The deadline
+	// turns that into a test failure.
+	reconnectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	start := time.Now()
-	err = client.Publish(ctx, broker.Envelope{Exchange: "it_reconnect", RoutingKey: "all", Body: []byte("m2")})
+	err = client.Publish(reconnectCtx, broker.Envelope{Exchange: "it_reconnect", RoutingKey: "all", Body: []byte("m2")})
 
 	require.NoError(t, err)
 	assert.Less(t, time.Since(start), 2*time.Second)

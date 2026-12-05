@@ -171,34 +171,42 @@ go run ./cmd/feed-sim -scenario stream -count 200 -drop 0.1 -dup 0.05 -reorder 0
 assigned, so a receiver sees gaps, repeats and out-of-order numbers. `-transport unicast` sends to `127.0.0.1` on the
 same ports instead of the groups. At the end it logs one `op=sim_done` line per packet kind with the counts.
 
-The gateway needs the stack (`make up`). Start it first, then the simulator in a second terminal; Ctrl+C stops it:
+The gateway needs the stack. Run the steps in this order. A message published before its queue is bound has no queue
+to go to, and RabbitMQ drops it (see [unroutable messages](https://www.rabbitmq.com/docs/publishers#unroutable)).
 
 ```bash
-make gateway                                          # go run ./cmd/feed-gateway
-go run ./cmd/feed-sim -scenario stream -rate 50 -count 100
+make up
+make gateway                                          # first terminal; Ctrl+C stops it
 ```
 
-At start-up it connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic exchange for
-every exchange named in the group file. A broker that is down at that moment stops the start-up with
-`op=broker_connect_failed` and no password in the message. Every packet is then published unchanged to the exchange
-and routing key of its group. To look at the messages, bind a queue to the exchange once the gateway has declared it
-and read the queue in the management UI (`http://localhost:15673`, Queues, Get messages):
+In a second terminal, once the gateway logs `op=broker_connected`, bind a queue to the exchange it declared, then
+start the simulator:
 
 ```bash
 A='curl -s -u lab:lab -H content-type:application/json'; B=http://localhost:15673/api
 $A -X PUT $B/queues/%2Flab/LAB_demo_all_messages -d '{"durable":true}'
 $A -X POST $B/bindings/%2Flab/e/demo_all_raw/q/LAB_demo_all_messages -d '{"routing_key":"#"}'
+go run ./cmd/feed-sim -scenario stream -rate 50 -count 100
 ```
+
+At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
+exchange for every exchange named in the group file. A broker that is down at that moment stops the start-up with
+`op=broker_connect_failed` and no password in the message. Every packet is then published unchanged to the exchange
+and routing key of its group. The management UI shows the queued messages (`http://localhost:15673`, Queues, Get
+messages).
 
 A publish that fails closes the connection, connects again after 200 ms (doubling up to 5 s), declares the exchanges
 again and sends the same message, until it goes through. The gateway logs one `WARN op=publish_failed` when the
-outage starts and one `op=broker_reconnected` with the number of attempts when it ends. No message is dropped by the
-gateway. While the broker is down the channel between the listeners and the publisher fills up, and the listeners
-wait. Publishing uses neither confirms nor persistent messages: a publish that returns means the bytes were written to
-the socket, not that a queue holds the message (see [publisher confirms](https://www.rabbitmq.com/docs/confirms)).
+outage starts and one `op=broker_reconnected` with the number of attempts when it ends. While the broker is down the
+channel between the listeners and the publisher fills up, and the listeners wait. Publishing uses neither confirms
+nor persistent messages: a publish that returns means the bytes were written to the socket, not that a queue holds
+the message (see [publisher confirms](https://www.rabbitmq.com/docs/confirms)).
 
-On Ctrl+C the listeners stop first and the publisher then sends what is still queued, for at most 3 seconds.
-`op=gateway_stopped` reports `published` and `unpublished`.
+On Ctrl+C the listeners stop first and the publisher then sends what is still queued, for at most 3 seconds. A
+broker that is down keeps the retries going until that limit. The packets still queued then are not sent, and
+`op=gateway_stopped` counts them in `unpublished` next to `published`. A second Ctrl+C stops the process at once,
+without the drain. A broker that does not confirm the close of the connection is logged as
+`WARN op=broker_close_failed`, and the gateway still exits with status 0.
 
 It joins every group on the interface that owns `SERVER_IP_ADDRESS` (empty: the kernel picks one from its routing
 table). An address on no interface, or on an interface that is down or has no `MULTICAST` flag, such as a Linux
