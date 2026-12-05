@@ -140,3 +140,37 @@ func TestIntegrationPublishSurvivesADroppedConnection(t *testing.T) {
 		assert.Equal(t, want, string(msg.Body))
 	}
 }
+
+// A connection that drops before the first declaration leaves the client
+// with a dead session. The declaration has to open a new one.
+func TestIntegrationDeclareExchangeSurvivesADroppedConnection(t *testing.T) {
+	cfg := requireBroker(t)
+	ctx := context.Background()
+	var conns []net.Conn
+	netDial := func(network, addr string) (net.Conn, error) {
+		conn, err := amqp.DefaultDial(5*time.Second)(network, addr)
+		if err == nil {
+			conns = append(conns, conn)
+		}
+		return conn, err
+	}
+	client, err := dialWith(ctx, cfg, netDial)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.Len(t, conns, 1)
+	require.NoError(t, conns[0].Close())
+	// The library marks the connection closed on its reader goroutine. A
+	// declaration sent before that fails with the socket error instead.
+	amqpConn := client.sess.conn.(*amqp.Connection)
+	require.Eventually(t, amqpConn.IsClosed, 5*time.Second, 10*time.Millisecond)
+	declareCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	err = client.DeclareExchange(declareCtx, "it_declare_reconnect")
+
+	require.NoError(t, err)
+	assert.Len(t, conns, 2, "one connection before the cut and one after")
+	ch := openQueue(t, cfg, "it_declare_reconnect", "it_declare_reconnect_q")
+	require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_declare_reconnect", RoutingKey: "all", Body: []byte("m1")}))
+	waitForDepth(t, ch, "it_declare_reconnect_q", 1)
+}

@@ -423,6 +423,67 @@ func TestPublishReconnectsAgainAfterACancelledReconnect(t *testing.T) {
 	assert.Len(t, second.ch.publishes, 1)
 }
 
+func TestDeclareExchangeReconnectsWhenTheConnectionIsClosed(t *testing.T) {
+	first, second := newSession(), newSession()
+	first.ch.declareErr = amqp.ErrClosed
+	d := &fakeDialer{script: []dialStep{{sess: second.session}}}
+	c := clientWith(first, d, &fakeWait{})
+
+	err := c.DeclareExchange(context.Background(), "a")
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, d.calls)
+	assert.Equal(t, 1, first.conn.closes, "the dead connection is closed")
+	assert.Equal(t, []string{"a"}, c.exchanges)
+	require.Len(t, second.ch.declares, 1)
+	assert.Equal(t, "a", second.ch.declares[0].name)
+	assert.Equal(t, 0, second.conn.closes)
+}
+
+func TestDeclareExchangeDoesNotReconnectOnARefusal(t *testing.T) {
+	first := newSession()
+	refusal := &amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - inequivalent arg 'type'"}
+	first.ch.declareErr = refusal
+	d := &fakeDialer{}
+	w := &fakeWait{}
+	c := clientWith(first, d, w)
+
+	err := c.DeclareExchange(context.Background(), "a")
+
+	assert.ErrorIs(t, err, refusal)
+	assert.Equal(t, 0, d.calls)
+	assert.Empty(t, w.waits)
+	assert.Equal(t, 0, first.conn.closes)
+	assert.Empty(t, c.exchanges)
+}
+
+func TestDeclareExchangeReconnectsAfterACancelledReconnect(t *testing.T) {
+	first, second := newSession(), newSession()
+	first.ch.publishErr = amqp.ErrClosed
+	d := &fakeDialer{script: []dialStep{{sess: second.session}}}
+	w := &fakeWait{cancelAt: 1}
+	c := clientWith(first, d, w)
+	require.ErrorIs(t, c.Publish(context.Background(), testEnvelope), context.Canceled)
+	w.cancelAt = 0
+
+	err := c.DeclareExchange(context.Background(), "a")
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, d.calls)
+	assert.Len(t, second.ch.declares, 1)
+}
+
+func TestDeclareExchangeAfterCloseDoesNotReconnect(t *testing.T) {
+	d := &fakeDialer{}
+	c := clientWith(newSession(), d, &fakeWait{})
+	require.NoError(t, c.Close())
+
+	err := c.DeclareExchange(context.Background(), "a")
+
+	assert.ErrorIs(t, err, amqp.ErrClosed)
+	assert.Equal(t, 0, d.calls)
+}
+
 func TestPublishAfterCloseDoesNotReconnect(t *testing.T) {
 	first := newSession()
 	d := &fakeDialer{}
