@@ -57,6 +57,18 @@ groups:
 	assert.ErrorContains(t, err, "field raw_logs not found")
 }
 
+// pool_size named a worker pool that the multiplexer does not have. A file
+// that still sets it fails to load.
+func TestLoadAppRejectsTheOldPoolSizeKey(t *testing.T) {
+	path := writeFile(t, "config.yaml", `
+multiplexer:
+  enabled: true
+  pool_size: 64
+`)
+	_, err := LoadApp(path)
+	assert.ErrorContains(t, err, "line 4: field pool_size not found in type config.Multiplexer")
+}
+
 func TestLoadMulticastInvalidFileNameIsReported(t *testing.T) {
 	path := writeFile(t, "Demo Market.yaml", `
 groups:

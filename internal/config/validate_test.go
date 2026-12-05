@@ -307,3 +307,22 @@ func TestAppValidateReplicaMustDifferFromPrimary(t *testing.T) {
 	app.Multiplexer.Replicas = []Replica{{VHost: app.RabbitMQ.VHost}}
 	assert.ErrorContains(t, app.Validate(), "equals the primary vhost")
 }
+
+func TestAppValidateMultiplexerQueueSize(t *testing.T) {
+	app, err := LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+
+	app.Multiplexer.QueueSize = 0
+	assert.EqualError(t, app.Validate(), "multiplexer.queue_size must be > 0, got 0")
+
+	app.Multiplexer.Enabled = false
+	assert.NoError(t, app.Validate(), "a disabled multiplexer needs no queue size")
+}
+
+func TestAppValidateReplicaVHostsMustDiffer(t *testing.T) {
+	app, err := LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+
+	app.Multiplexer.Replicas = []Replica{{VHost: "/x"}, {VHost: "/x"}, {VHost: "/y"}}
+	assert.EqualError(t, app.Validate(), `multiplexer.replicas[1].vhost "/x" repeats replicas[0]`)
+}

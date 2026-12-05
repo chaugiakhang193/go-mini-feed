@@ -21,6 +21,8 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
+	"github.com/chaugiakhang193/go-mini-feed/internal/broker/multiplexer"
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker/rabbitmq"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/gateway"
@@ -30,6 +32,10 @@ import (
 
 // connectionName is the name the broker shows for the gateway connection.
 const connectionName = "feed-gateway"
+
+// replicaConnectionName is the name the broker shows for each replica
+// connection.
+const replicaConnectionName = "feed-gateway-replica"
 
 // drainTimeout bounds how long the gateway keeps publishing what is queued
 // after Ctrl+C. A broker that is down at that moment does not hold the
@@ -97,14 +103,24 @@ func main() {
 		log.Fatalf("op=broker_connect_failed host=%s port=%d vhost=%s err=%v",
 			env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, err)
 	}
-	log.Printf("op=broker_connected host=%s port=%d vhost=%s name=%s",
+	log.Printf("op=broker_connected host=%s port=%d vhost=%s name=%s role=primary",
 		env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, connectionName)
+
+	var b broker.Broker = client
+	if app.Multiplexer.Enabled {
+		replicas, err := dialReplicas(ctx, env, app.Multiplexer.Replicas)
+		if err != nil {
+			client.Close()
+			log.Fatal(err)
+		}
+		b = multiplexer.New(client, replicas, multiplexer.Config{QueueSize: app.Multiplexer.QueueSize})
+	}
 
 	raw := logger.NewRaw(app.Gateway.RawLog.Dir, mc.Market, app.Gateway.RawLog.QueueSize)
 	sources, conns, err := join(mc, ifi, app.Gateway, raw)
 	if err != nil {
 		raw.Close()
-		client.Close()
+		b.Close()
 		log.Fatalf("op=join_failed err=%v", err)
 	}
 	defer closeAll(conns)
@@ -114,19 +130,49 @@ func main() {
 		DrainTimeout: drainTimeout,
 		Routes:       routes(mc),
 	}
-	_, runErr := gateway.Run(ctx, client, cfg, sources)
+	_, runErr := gateway.Run(ctx, b, cfg, sources)
 	// Run returns after every listener has stopped. Nothing records any more,
 	// and the raw log can close.
 	rawErr := raw.Close()
 	log.Printf("op=raw_log_closed dropped=%d", raw.Dropped())
-	// By the time the broker connection closes, Run has counted unsent packets in unpublished.
-	if err := client.Close(); err != nil {
+	// By the time the broker connections close, Run has counted unsent packets in unpublished.
+	if err := b.Close(); err != nil {
 		log.Printf("WARN op=broker_close_failed err=%v", err)
 	}
 	if err := errors.Join(runErr, rawErr); err != nil {
 		closeAll(conns)
 		log.Fatalf("op=gateway_failed err=%v", err)
 	}
+}
+
+// dialReplicas connects to every replica vhost with the host and credentials
+// of the primary. A replica that cannot be reached at start-up is a
+// configuration error, like a wrong primary vhost. The clients already open
+// are closed, and the returned error stops the start-up. The breaker of the
+// multiplexer handles an outage after start-up.
+func dialReplicas(ctx context.Context, env *config.Env, cfgs []config.Replica) ([]multiplexer.Replica, error) {
+	var replicas []multiplexer.Replica
+	for _, r := range cfgs {
+		client, err := rabbitmq.Dial(ctx, rabbitmq.Config{
+			Host:     env.RabbitMQHost,
+			Port:     env.RabbitMQPort,
+			User:     env.RabbitMQUser,
+			Password: env.RabbitMQPassword,
+			VHost:    r.VHost,
+			Name:     replicaConnectionName,
+		})
+		if err != nil {
+			for _, open := range replicas {
+				open.Broker.Close()
+			}
+			return nil, fmt.Errorf("op=broker_connect_failed host=%s port=%d vhost=%s role=replica err=%w",
+				env.RabbitMQHost, env.RabbitMQPort, r.VHost, err)
+		}
+		log.Printf("op=broker_connected host=%s port=%d vhost=%s name=%s role=replica",
+			env.RabbitMQHost, env.RabbitMQPort, r.VHost, replicaConnectionName)
+		replicas = append(replicas, multiplexer.Replica{Name: r.VHost, Broker: client})
+	}
+	return replicas, nil
 }
 
 // join opens one socket per group and logs the receive buffer each one got.
@@ -195,7 +241,7 @@ func printConfig(w io.Writer, app *config.App, mc *config.Multicast, env *config
 		env.RabbitMQUser, env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, mask(env.RabbitMQPassword))
 	if app.Multiplexer.Enabled {
 		for _, r := range app.Multiplexer.Replicas {
-			fmt.Fprintf(w, "replica     vhost=%s pool=%d\n", r.VHost, app.Multiplexer.PoolSize)
+			fmt.Fprintf(w, "replica     vhost=%s queue=%d\n", r.VHost, app.Multiplexer.QueueSize)
 		}
 	}
 	fmt.Fprintf(w, "nic         %s\n", nic)

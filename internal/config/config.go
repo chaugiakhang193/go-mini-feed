@@ -27,10 +27,12 @@ type Exchanges struct {
 	BidOffer string `yaml:"bid_offer"`
 }
 
+// Multiplexer copies what the gateway publishes to replica vhosts.
+// QueueSize is the capacity of the queue of each replica.
 type Multiplexer struct {
-	Enabled  bool      `yaml:"enabled"`
-	PoolSize int       `yaml:"pool_size"`
-	Replicas []Replica `yaml:"replicas"`
+	Enabled   bool      `yaml:"enabled"`
+	QueueSize int       `yaml:"queue_size"`
+	Replicas  []Replica `yaml:"replicas"`
 }
 
 type Replica struct {

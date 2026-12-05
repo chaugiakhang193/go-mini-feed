@@ -57,7 +57,7 @@ Exchange simulator (feed-sim)
 │        │ declares each exchange the first time it sees it
 │        ▼ publish through the broker interface
 │  gateway → replicating broker ─┬─ RabbitMQ /lab            primary, synchronous, retried with exponential backoff
-│                                └─ RabbitMQ /lab-replica    replica, asynchronous worker pool, circuit breaker
+│                                └─ RabbitMQ /lab-replica    replica, asynchronous: one goroutine, bounded queue, circuit breaker
 └──────────────────────────────────────────────────────────────────────────────────────────
 │
 RabbitMQ  (vhost /lab)
@@ -201,6 +201,18 @@ outage starts and one `op=broker_reconnected` with the number of attempts when i
 channel between the listeners and the publisher fills up, and the listeners wait. Publishing uses neither confirms
 nor persistent messages: a publish that returns means the bytes were written to the socket, not that a queue holds
 the message (see [publisher confirms](https://www.rabbitmq.com/docs/confirms)).
+
+With `multiplexer.enabled: true` the gateway also connects to every vhost under `multiplexer.replicas`, under the
+connection name `feed-gateway-replica`. A replica that cannot be reached at start-up stops the start-up like the
+primary does. Each packet goes to the primary first, and its errors and retries are the ones described above. Only a
+packet the primary accepted is copied to the replicas. Each replica has its own queue of `multiplexer.queue_size`
+packets and one goroutine that publishes from it in order, with a 1 s timeout per publish. A slow or stopped replica
+never holds up the primary. A full queue drops the packet for that replica. After 5 failed publishes in a row the
+replica's circuit breaker opens and the packets are skipped for 5 s. One publish then tries the replica again, and
+success closes the breaker. A replica can miss packets. The packets it gets keep the order of the primary. The
+gateway logs `WARN op=replica_breaker_open` and `op=replica_breaker_closed` when the breaker changes state. On exit
+the replicas get at most 2 s more to publish what is queued, and each logs one `op=replica_stopped` line with `sent`,
+`dropped`, `skipped` and `failed`.
 
 On Ctrl+C the listeners stop first and the publisher then sends what is still queued, for at most 3 seconds. A
 broker that is down keeps the retries going until that limit. The packets still queued then are not sent, and

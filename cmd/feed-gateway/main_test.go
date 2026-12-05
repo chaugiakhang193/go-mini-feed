@@ -40,6 +40,7 @@ func TestPrintConfigNeverPrintsThePassword(t *testing.T) {
 	assert.NotContains(t, out.String(), "s3cr3t-value")
 	assert.Contains(t, out.String(), "lab@localhost:5672 vhost=/lab password=******")
 	assert.Contains(t, out.String(), "security_definition  239.255.10.1:46001 raw_log=true")
+	assert.Contains(t, out.String(), "replica     vhost=/lab-replica queue=10000\n")
 }
 
 func TestMask(t *testing.T) {

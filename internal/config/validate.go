@@ -44,12 +44,19 @@ func (a *App) Validate() error {
 	positive("rabbitmq.prefetch", a.RabbitMQ.Prefetch)
 
 	if a.Multiplexer.Enabled {
-		positive("multiplexer.pool_size", a.Multiplexer.PoolSize)
+		positive("multiplexer.queue_size", a.Multiplexer.QueueSize)
+		// Two replicas on one vhost would receive every message twice.
+		seen := make(map[string]int)
 		for i, r := range a.Multiplexer.Replicas {
 			nonEmpty(fmt.Sprintf("multiplexer.replicas[%d].vhost", i), r.VHost)
 			if r.VHost == a.RabbitMQ.VHost {
 				errs = append(errs, fmt.Errorf("multiplexer.replicas[%d].vhost %q equals the primary vhost", i, r.VHost))
 			}
+			if first, ok := seen[r.VHost]; ok {
+				errs = append(errs, fmt.Errorf("multiplexer.replicas[%d].vhost %q repeats replicas[%d]", i, r.VHost, first))
+				continue
+			}
+			seen[r.VHost] = i
 		}
 	}
 
