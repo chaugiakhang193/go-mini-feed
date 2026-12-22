@@ -19,7 +19,7 @@ measure what happens when they are done wrong.
 | RabbitMQ labs: unroutable messages, publisher confirms, durability across a restart, retry limits, per-key order in a worker pool | done |
 | `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ; publisher confirms planned |
 | `feed-sim` (exchange simulator) | done |
-| `feed-processor` | planned |
+| `feed-processor` | consumes the raw queue with manual acknowledgements and decodes on one partition per instrument; handlers and JSON output planned |
 | `feed-consumer` | planned |
 
 ## Target architecture
@@ -115,6 +115,12 @@ Downstream consumers declare their own queues and bind the routing keys they nee
 - **Partition by instrument.** Messages about one instrument must be handled in order (a security definition before
   its prices), while different instruments can run in parallel. Hashing the security ID to a fixed partition gives
   both, the same way keyed partitions work in Kafka. Adding workers to one partition would break the ordering.
+  The partition is chosen from tag 48 of the raw bytes. `fix.Scan` finds it without decoding the message and compares
+  the tag from the start of a field, since `148=` ends in `48=` too.
+- **The prefetch bounds the partitions.** RabbitMQ sends at most `rabbitmq.prefetch` messages ahead of their
+  acknowledgements, so a partition whose buffer is at least that large never fills up. With a smaller
+  `processor.partition_buffer` a busy instrument can fill its partition, the messages that do not fit go back to the
+  queue, and they come back behind newer ones. The processor warns about that at start-up.
 - **Acknowledge after the work is done.** The processor acks a message only after handling it succeeds and, when the
   message produces an output, after that output is published. A crash before the ack causes redelivery instead of
   silent loss (at-least-once). Durability end to end also needs publisher confirms and persistent messages. See
@@ -192,6 +198,28 @@ $A -X PUT $B/queues/%2Flab/LAB_demo_all_messages -d '{"durable":true}' &&
 $A -X POST $B/bindings/%2Flab/e/demo_all_raw/q/LAB_demo_all_messages -d '{"routing_key":"#"}' &&
 go run ./cmd/feed-sim -scenario stream -rate 50 -count 100
 ```
+
+`make processor` starts the other end. It declares the input queue, the raw exchange and the binding itself, so with
+the processor running the `curl` step is not needed and the processor may start before or after the gateway:
+
+```bash
+make processor                                        # first terminal
+make gateway                                          # second terminal
+go run ./cmd/feed-sim -scenario stream -rate 2000 -count 10000
+```
+
+The processor decodes every message on the partition of its instrument and acknowledges it. It has no output. The log
+counts the messages by FIX type every 10 s and at the stop:
+
+```
+op=processor_stopped received=10070 acked=10070 requeued=0 rejected=0 unsettled=0 type.0=10 type.W=40 type.X=10000 type.d=20 stop_ms=0
+```
+
+`received` is the sum of the next four. `rejected` messages are not valid FIX, and they are dropped instead of
+requeued, since a message that cannot be decoded would come back forever. `unsettled` messages got no answer and the
+broker delivers them again. On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most
+3 seconds, and whatever is left returns to the queue. A processor that is killed loses nothing either: every message
+without an acknowledgement goes back to the queue. A lost connection ends the process with status 1.
 
 At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
 exchange for every exchange named in the group file. A broker that is down at that moment stops the start-up with
@@ -369,14 +397,17 @@ To measure a listener that waits, check out the commit that added the lab.
 
 ```
 cmd/feed-gateway/          gateway: joins the groups, raw log, publishes to RabbitMQ, shutdown on Ctrl+C
+cmd/feed-processor/        processor: consumes the raw queue, one partition per instrument
 cmd/feed-sim/              exchange simulator: flags, UDP sockets, shutdown on Ctrl+C
 internal/broker/           the Broker interface the binaries publish through
-internal/broker/rabbitmq/  RabbitMQ client: durable topic exchanges, publish, reconnect with backoff
+internal/broker/rabbitmq/  RabbitMQ client: durable topic exchanges, publish, reconnect with backoff, consumer
 internal/config/           YAML + environment loading and validation
 internal/gateway/          one publisher for all listeners: routing, drain on shutdown
 internal/fix/              FIX tag=value encoding, decoding and repeating groups
 internal/logger/           raw feed files per day, market and group
 internal/multicast/        interface choice, group join, receive buffer check, read loop
+internal/partition/        worker pool that keeps the order of each key
+internal/processor/        decodes the raw queue on the pool and answers the broker
 internal/sim/              synthetic market: instruments, packets, order books, trades, scenarios, network faults
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder
