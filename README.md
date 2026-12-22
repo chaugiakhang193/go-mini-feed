@@ -96,6 +96,7 @@ RabbitMQ  (vhost /lab)
 │  the processor publishes the result
 │        ▼
 │  handled, output published if any → ack      broken message → reject         (at-least-once delivery)
+│                                              └─ RabbitMQ dead-letters it: exchange demo_rejected → demo_rejected_messages
 └──────────────────────────────────────────────────────────────────────────────────────────
 │
 RabbitMQ  (vhost /lab)
@@ -232,7 +233,12 @@ op=processor_stopped received=10047 acked=10047 requeued=0 rejected=0 unsettled=
 ```
 
 `received` is the sum of the next four. `rejected` messages are not valid FIX or lack a field the handler needs. They
-are dropped instead of requeued, since the same bytes would fail again and come back forever. `skipped` messages have a
+are not requeued, since the same bytes would fail again and come back forever. The broker moves them to the queue
+`demo_rejected_messages`, which keeps the latest 10,000 for a look at the raw bytes. A policy in
+`deployments/rabbitmq/definitions.json` sets that up. RabbitMQ
+[recommends policies](https://www.rabbitmq.com/docs/dlx) over queue arguments for dead lettering, since
+an argument cannot be changed on a queue that exists. A stack that was started before the policy was added needs
+`docker compose -f deployments/docker-compose.yml restart rabbitmq` to load it. `skipped` messages have a
 type without a handler. A `35=X` packet that arrives without its definition has no symbol. It is acknowledged and
 counted as `dropped.no_definition`. A few of them are normal when prices follow the definitions at once. The two kinds
 come from different multicast groups, and nothing orders one group behind another. `unsettled` messages got no answer and the broker delivers them again.

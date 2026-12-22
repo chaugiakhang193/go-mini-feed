@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
@@ -22,6 +24,36 @@ func TestLoadRepoConfigs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "demo", mc.Market)
 	assert.Len(t, mc.Groups, 4)
+}
+
+// The dead letter policy finds the input queue by name. A renamed queue would
+// lose its rejected messages without an error.
+func TestRepoDefinitionsDeadLetterTheInputQueue(t *testing.T) {
+	app, err := LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+	data, err := os.ReadFile("../../deployments/rabbitmq/definitions.json")
+	require.NoError(t, err)
+	var defs struct {
+		Exchanges []struct{ VHost, Name string }
+		Bindings  []struct{ VHost, Source string }
+		Policies  []struct {
+			VHost, Pattern string
+			Definition     map[string]any
+		}
+	}
+	require.NoError(t, json.Unmarshal(data, &defs))
+
+	var target any
+	for _, p := range defs.Policies {
+		if p.VHost == app.RabbitMQ.VHost && regexp.MustCompile(p.Pattern).MatchString(app.RabbitMQ.InputQueue) {
+			target = p.Definition["dead-letter-exchange"]
+		}
+	}
+	require.NotNil(t, target, "no policy for %s", app.RabbitMQ.InputQueue)
+	require.Len(t, defs.Exchanges, 1)
+	assert.Equal(t, target, defs.Exchanges[0].Name)
+	require.Len(t, defs.Bindings, 1)
+	assert.Equal(t, target, defs.Bindings[0].Source)
 }
 
 func TestMarketFromPath(t *testing.T) {

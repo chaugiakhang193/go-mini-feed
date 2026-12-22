@@ -14,5 +14,32 @@
   "permissions": [
     { "user": "lab", "vhost": "/lab", "configure": ".*", "write": ".*", "read": ".*" },
     { "user": "lab", "vhost": "/lab-replica", "configure": ".*", "write": ".*", "read": ".*" }
+  ],
+  "exchanges": [
+    { "vhost": "/lab", "name": "demo_rejected", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
+  ],
+  "queues": [
+    { "vhost": "/lab", "name": "demo_rejected_messages", "durable": true, "auto_delete": false, "arguments": {} }
+  ],
+  "bindings": [
+    { "vhost": "/lab", "source": "demo_rejected", "destination": "demo_rejected_messages", "destination_type": "queue", "routing_key": "", "arguments": {} }
+  ],
+  "policies": [
+    {
+      "vhost": "/lab",
+      "name": "input-dead-letter",
+      "pattern": "^LAB_demo_all_messages$",
+      "apply-to": "queues",
+      "priority": 0,
+      "definition": { "dead-letter-exchange": "demo_rejected" }
+    },
+    {
+      "vhost": "/lab",
+      "name": "rejected-limit",
+      "pattern": "^demo_rejected_messages$",
+      "apply-to": "queues",
+      "priority": 0,
+      "definition": { "max-length": 10000 }
+    }
   ]
 }
