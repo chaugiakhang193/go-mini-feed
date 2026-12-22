@@ -126,6 +126,7 @@ type output struct {
 }
 
 func (o *output) DeclareExchange(context.Context, string) error { return nil }
+func (o *output) Sync(context.Context) error                    { return nil }
 func (o *output) Close() error                                  { return nil }
 
 func (o *output) Publish(ctx context.Context, e broker.Envelope) error {

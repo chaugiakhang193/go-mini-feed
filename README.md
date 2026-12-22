@@ -17,7 +17,7 @@ measure what happens when they are done wrong.
 | Configuration: YAML structure + environment values, validated on load | done |
 | FIX 4.4 codec: encoding, decoding, BodyLength and CheckSum checks, repeating groups | done |
 | RabbitMQ labs: unroutable messages, publisher confirms, durability across a restart, retry limits, per-key order in a worker pool | done |
-| `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ; publisher confirms planned |
+| `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ with publisher confirms |
 | `feed-sim` (exchange simulator) | done |
 | `feed-processor` | consumes the raw queue with manual acknowledgements, handles it on one partition per instrument and publishes trades and quotes as JSON; its records survive a restart in Redis |
 | `feed-consumer` | planned |
@@ -124,8 +124,8 @@ Downstream consumers declare their own queues and bind the routing keys they nee
   queue, and they come back behind newer ones. The processor warns about that at start-up.
 - **Acknowledge after the work is done.** The processor acks a message only after handling it succeeds and, when the
   message produces an output, after that output is published. A crash before the ack causes redelivery instead of
-  silent loss (at-least-once). Durability end to end also needs publisher confirms and persistent messages. See
-  RabbitMQ's
+  silent loss (at-least-once). Durability end to end also needs publisher confirms and persistent messages, since a
+  publish that returns has only reached the socket. See RabbitMQ's
   [consumer acknowledgements and publisher confirms](https://www.rabbitmq.com/docs/confirms).
 - **Repeating groups are rebuilt from ordered fields.** In a FIX repeating group every entry starts with the same tag,
   and the group has no end marker. The decoder keeps fields in wire order, starts an entry at the group's first tag and
@@ -270,9 +270,15 @@ counts every 10 s between publishes. The first drop of a group is then logged as
 `WARN op=queue_full group=... dropped=...`, and `op=packets` and `op=gateway_stopped` end with the total `dropped`.
 During an outage the publisher waits inside a publish, so the warning follows `op=broker_reconnected`. A listener that
 waited would stop reading its socket, and the kernel would drop the packets that no longer fit in the receive buffer
-without the gateway counting them (`labs/backpressure` measures both). Publishing uses neither confirms nor persistent
-messages: a publish that returns means the bytes were written to the socket, not that a queue holds the message (see
-[publisher confirms](https://www.rabbitmq.com/docs/confirms)).
+without the gateway counting them (`labs/backpressure` measures both).
+
+The gateway publishes persistent messages and waits for the broker to
+[confirm](https://www.rabbitmq.com/docs/confirms) them. It does not wait after every packet. It sends what is queued,
+at most 500 packets, and waits once for all of them. `published` counts confirmed packets. A connection that breaks
+before the confirm leaves the gateway without an answer, and it sends the unconfirmed packets again on the next one.
+Some of them can arrive twice, and `seq` tells the copies apart. A packet that no queue is bound for is confirmed too
+and then gone. The broker returns it first, and the gateway logs the first one as `WARN op=message_unroutable` and the
+total at the stop. The replicas get neither confirms nor persistent messages.
 
 With `multiplexer.enabled: true` the gateway also connects to every vhost under `multiplexer.replicas`, under the
 connection name `feed-gateway-replica`. A replica that cannot be reached at start-up stops the start-up like the

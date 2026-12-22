@@ -297,6 +297,9 @@ func (b *slowBroker) Publish(ctx context.Context, e broker.Envelope) error {
 	return nil
 }
 
+// Sync has nothing to wait for. The delay of Publish stands for the confirm.
+func (b *slowBroker) Sync(context.Context) error { return nil }
+
 func (b *slowBroker) Close() error { return nil }
 
 // parseSeq reads the number of a seq=<n> payload.

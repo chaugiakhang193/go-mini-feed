@@ -44,6 +44,7 @@ func (a *acks) Reject() error  { return nil }
 type published struct{ envelopes []broker.Envelope }
 
 func (p *published) DeclareExchange(context.Context, string) error { return nil }
+func (p *published) Sync(context.Context) error                    { return nil }
 func (p *published) Close() error                                  { return nil }
 func (p *published) Publish(_ context.Context, e broker.Envelope) error {
 	p.envelopes = append(p.envelopes, e)

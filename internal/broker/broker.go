@@ -16,7 +16,7 @@ type Envelope struct {
 }
 
 // Broker publishes envelopes. Publish returns nil once the message has been
-// handed to the broker connection. It does not promise that a queue holds it.
+// handed to the broker connection. Sync says whether the broker has it.
 type Broker interface {
 	// DeclareExchange creates a durable topic exchange, or checks that one
 	// with the same name and type exists.
@@ -24,6 +24,11 @@ type Broker interface {
 	// Publish sends e. Body is only read. An implementation may keep Body
 	// after Publish returns, and the caller must not change it afterwards.
 	Publish(ctx context.Context, e Envelope) error
+	// Sync waits until the broker is responsible for every message published
+	// before. One Sync after many publishes costs one round trip. An
+	// implementation that does not ask its broker for confirms returns nil at
+	// once.
+	Sync(ctx context.Context) error
 	// Close releases the connection. It is safe to call more than once.
 	Close() error
 }

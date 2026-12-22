@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -37,6 +38,12 @@ type Config struct {
 	VHost string
 	// Name is the connection name the management UI and rabbitmqctl show.
 	Name string
+	// Confirm makes a Client send persistent messages in confirm mode. Sync
+	// then says when the broker has them.
+	Confirm bool
+	// Mandatory makes the broker return a message that no queue is bound for.
+	// The Client counts and logs them. It needs Confirm.
+	Mandatory bool
 }
 
 // channel is the part of *amqp.Channel the client uses. Tests replace it.
@@ -49,13 +56,18 @@ type channel interface {
 type session struct {
 	conn io.Closer
 	ch   channel
+	receipts
+	isClosed func() bool
+	blocked  atomic.Bool
 }
 
-// Client publishes through one connection and one channel. It does not
-// publish with confirms, and its messages are transient. Publish returns nil
-// once the message is written to the socket.
+// Client publishes through one connection and one channel. Publish returns
+// nil once the message is written to the socket. Whether the broker has it is
+// known after Sync, and only with Config.Confirm. Without it the messages are
+// transient, and those on their way when the connection breaks are lost.
 //
-// A Client is not safe for concurrent use. The gateway has one publisher.
+// A Client is not safe for concurrent use, except for Health and Returned.
+// Each of the binaries has one publisher.
 type Client struct {
 	dial      func(ctx context.Context) (*session, error)
 	wait      func(ctx context.Context, d time.Duration) error
@@ -63,6 +75,14 @@ type Client struct {
 	exchanges []string
 	vhost     string
 	closed    bool
+
+	confirm, mandatory bool
+	// unconfirmed holds the sent messages the broker has not confirmed yet,
+	// oldest first.
+	unconfirmed []broker.Envelope
+	returned    atomic.Uint64
+	// live is sess for Health, which runs on other goroutines.
+	live atomic.Pointer[session]
 	link
 }
 
@@ -86,7 +106,7 @@ func dialWith(ctx context.Context, cfg Config, netDial func(network, addr string
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{wait: sleep, vhost: cfg.VHost}
+	c := &Client{wait: sleep, vhost: cfg.VHost, confirm: cfg.Confirm, mandatory: cfg.Mandatory}
 	c.dial = func(ctx context.Context) (*session, error) {
 		return connect(ctx, cfg, uri, c.track(ctx, netDial))
 	}
@@ -95,7 +115,7 @@ func dialWith(ctx context.Context, cfg Config, netDial func(network, addr string
 	if err != nil {
 		return nil, err
 	}
-	c.sess = sess
+	c.use(sess)
 	return c, nil
 }
 
@@ -105,7 +125,25 @@ func connect(ctx context.Context, cfg Config, uri string, netDial func(network, 
 	if err != nil {
 		return nil, err
 	}
-	return &session{conn: conn, ch: ch}, nil
+	s := &session{conn: conn, ch: ch, isClosed: conn.IsClosed}
+	go s.watchBlocked(cfg.VHost, conn.NotifyBlocked(make(chan amqp.Blocking, 1)))
+	if !cfg.Confirm {
+		return s, nil
+	}
+	if s.receipts, err = confirmMode(ch); err != nil {
+		conn.Close()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// use makes sess the session of the client. A nil sess leaves it without one.
+func (c *Client) use(sess *session) {
+	c.sess = sess
+	c.live.Store(sess)
 }
 
 // amqpConfig returns the library settings for cfg.
@@ -183,8 +221,10 @@ func declareTopic(ch channel, name string) error {
 	return ch.ExchangeDeclare(name, "topic", true, false, false, false, nil)
 }
 
-// Publish sends e.Body unchanged, as a transient message with no content type
-// and without the mandatory or immediate flags.
+// Publish sends e.Body unchanged and with no content type. With
+// Config.Confirm the message is persistent and stays with the client until
+// the broker confirms it. Publish calls Sync first when maxUnconfirmed
+// messages wait for their confirm.
 //
 // A publish error while ctx is alive ends the session. A channel can close
 // while its connection stays open, and Publish treats every error the same
@@ -204,11 +244,19 @@ func (c *Client) Publish(ctx context.Context, e broker.Envelope) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(c.unconfirmed) >= maxUnconfirmed {
+		if err := c.Sync(ctx); err != nil {
+			return err
+		}
+	}
 	defer c.watch(ctx)()
 	for {
 		if c.sess != nil {
-			err := c.sess.ch.PublishWithContext(ctx, e.Exchange, e.RoutingKey, false, false, amqp.Publishing{Body: e.Body})
+			err := c.send(ctx, c.sess, e)
 			if err == nil {
+				if c.confirm {
+					c.unconfirmed = append(c.unconfirmed, e)
+				}
 				return nil
 			}
 			if ctx.Err() != nil {
@@ -223,11 +271,20 @@ func (c *Client) Publish(ctx context.Context, e broker.Envelope) error {
 	}
 }
 
+// send writes e to the socket of s.
+func (c *Client) send(ctx context.Context, s *session, e broker.Envelope) error {
+	msg := amqp.Publishing{Body: e.Body}
+	if c.confirm {
+		msg.DeliveryMode = amqp.Persistent
+	}
+	return s.ch.PublishWithContext(ctx, e.Exchange, e.RoutingKey, c.mandatory, false, msg)
+}
+
 // dropSession closes the connection of the failed session. Its close error
 // adds nothing to the publish error that led here.
 func (c *Client) dropSession() {
 	c.sess.conn.Close()
-	c.sess = nil
+	c.use(nil)
 }
 
 // reconnect waits, opens a new session and repeats with a longer wait until
@@ -244,7 +301,7 @@ func (c *Client) reconnect(ctx context.Context) error {
 		}
 		sess, err := c.open(ctx)
 		if err == nil {
-			c.sess = sess
+			c.use(sess)
 			log.Printf("op=broker_reconnected attempts=%d outage_ms=%d vhost=%s", attempts, time.Since(started).Milliseconds(), c.vhost)
 			return nil
 		}
@@ -273,9 +330,9 @@ func refused(err error) bool {
 	}
 }
 
-// open dials and declares every remembered exchange on the new session, in
-// the order they were first declared. A session that cannot declare them is
-// closed and reported as failed.
+// open dials, declares every remembered exchange on the new session, in the
+// order they were first declared, and sends the unconfirmed messages again. A
+// session that fails on the way is closed and reported as failed.
 func (c *Client) open(ctx context.Context) (*session, error) {
 	sess, err := c.dial(ctx)
 	if err != nil {
@@ -283,6 +340,12 @@ func (c *Client) open(ctx context.Context) (*session, error) {
 	}
 	for _, name := range c.exchanges {
 		if err := declareTopic(sess.ch, name); err != nil {
+			sess.conn.Close()
+			return nil, err
+		}
+	}
+	for _, e := range c.unconfirmed {
+		if err := c.send(ctx, sess, e); err != nil {
 			sess.conn.Close()
 			return nil, err
 		}
@@ -311,13 +374,14 @@ func sleep(ctx context.Context, d time.Duration) error {
 // Close waits closeTimeout for the broker to confirm the close. A broker that
 // has not answered by then has its TCP connection closed, and Close returns
 // an error that says the close was not confirmed. The last packet written
-// may not have reached the broker in that case.
+// may not have reached the broker in that case. Close does not wait for
+// confirms.
 func (c *Client) Close() error {
 	c.closed = true
 	if c.sess == nil {
 		return nil
 	}
 	conn := c.sess.conn
-	c.sess = nil
+	c.use(nil)
 	return c.closeConn(conn)
 }

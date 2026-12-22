@@ -156,6 +156,13 @@ func (m *Multiplexer) Publish(ctx context.Context, e broker.Envelope) error {
 	return nil
 }
 
+// Sync waits for the primary to confirm what was published. The replicas are
+// not asked. They may miss messages, and waiting for them would let a slow one
+// hold up the primary.
+func (m *Multiplexer) Sync(ctx context.Context) error {
+	return m.primary.Sync(ctx)
+}
+
 // Close stops the replicas and closes every broker. The replica workers get
 // replicaDrainTimeout to publish what is still queued. After that their
 // publishes are cancelled, and the messages left count as dropped. Close logs

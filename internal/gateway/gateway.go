@@ -22,6 +22,11 @@ import (
 // arriving. Logging per packet would flood the log at feed rates.
 const countInterval = 10 * time.Second
 
+// maxBatch is the number of packets sent between two waits for the broker. A
+// wait costs a round trip and a write to disk. The packets that queue up
+// meanwhile share the next one.
+const maxBatch = 500
+
 // countPrefix starts the key of every per-group count in a log line.
 const countPrefix = "packets."
 
@@ -50,8 +55,10 @@ type Config struct {
 }
 
 // Stats is what a Run did. Packets counts the packets that reached the
-// publisher. Dropped counts, per group, the packets the sources dropped
-// because the queue was full.
+// publisher. Published counts those the broker has confirmed, when b asks for
+// confirms. An unpublished packet may still have reached the broker, if the
+// wait for its confirm was cut short. Dropped counts, per group, the packets
+// the sources dropped because the queue was full.
 type Stats struct {
 	Packets     map[string]uint64
 	Published   uint64
@@ -159,6 +166,10 @@ func declareExchanges(ctx context.Context, b broker.Broker, routes map[string]Ro
 // A group that delivers no packet still appears in the result with a count of
 // 0.
 //
+// The packets that are waiting go out as one batch, and one Sync confirms them
+// all. A single packet is a batch of its own. The slower the broker answers,
+// the larger the batches get.
+//
 // A failed publish is counted and the loop goes on. The first failure is
 // logged. The next ones are not. A broker that refuses one packet usually
 // refuses the following ones too.
@@ -175,6 +186,13 @@ func publish(ctx context.Context, b broker.Broker, routes map[string]Route, sour
 	var reported, reportedDropped uint64
 	full := make(map[string]bool, len(groups))
 	warned := false
+	abandon := func(n uint64, err error) {
+		stats.Unpublished += n
+		if !warned {
+			warned = true
+			log.Printf("WARN op=publish_abandoned err=%v", err)
+		}
+	}
 	ticker := time.NewTicker(countInterval)
 	defer ticker.Stop()
 	for {
@@ -183,17 +201,28 @@ func publish(ctx context.Context, b broker.Broker, routes map[string]Route, sour
 			if !ok {
 				return stats
 			}
-			stats.Packets[p.Group]++
-			route := routes[p.Group]
-			err := b.Publish(ctx, broker.Envelope{Exchange: route.Exchange, RoutingKey: route.RoutingKey, Body: p.Data})
-			if err == nil {
-				stats.Published++
+			var sent uint64
+			for n, more := 1, true; more; n++ {
+				stats.Packets[p.Group]++
+				route := routes[p.Group]
+				err := b.Publish(ctx, broker.Envelope{Exchange: route.Exchange, RoutingKey: route.RoutingKey, Body: p.Data})
+				if err != nil {
+					abandon(1, err)
+				} else {
+					sent++
+				}
+				if n == maxBatch {
+					break
+				}
+				p, more = next(out)
+			}
+			if sent == 0 {
 				continue
 			}
-			stats.Unpublished++
-			if !warned {
-				warned = true
-				log.Printf("WARN op=publish_abandoned err=%v", err)
+			if err := b.Sync(ctx); err != nil {
+				abandon(sent, err)
+			} else {
+				stats.Published += sent
 			}
 		case <-ticker.C:
 			dropped := droppedByGroup(sources)
@@ -205,6 +234,16 @@ func publish(ctx context.Context, b broker.Broker, routes map[string]Route, sour
 			}
 		}
 	}
+}
+
+// next returns a packet that is already waiting. ok is false when there is
+// none, or when out is closed and empty.
+func next(out <-chan multicast.Packet) (p multicast.Packet, ok bool) {
+	select {
+	case p, ok = <-out:
+	default:
+	}
+	return p, ok
 }
 
 // droppedByGroup adds up the drop counts of the sources per group.

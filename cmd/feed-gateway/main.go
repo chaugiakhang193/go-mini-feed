@@ -98,6 +98,10 @@ func main() {
 		Password: env.RabbitMQPassword,
 		VHost:    app.RabbitMQ.VHost,
 		Name:     connectionName,
+		// The gateway may start before the processor has declared its queue.
+		// The broker drops the packets then, and Mandatory makes that visible.
+		Confirm:   true,
+		Mandatory: true,
 	})
 	if err != nil {
 		log.Fatalf("op=broker_connect_failed host=%s port=%d vhost=%s err=%v",
@@ -136,6 +140,9 @@ func main() {
 	// and the raw log can close.
 	rawErr := raw.Close()
 	log.Printf("op=raw_log_closed dropped=%d", raw.Dropped())
+	if n := client.Returned(); n > 0 {
+		log.Printf("WARN op=unroutable_total count=%d hint=no queue is bound for these messages", n)
+	}
 	// By the time the broker connections close, Run has counted unsent packets in unpublished.
 	if err := b.Close(); err != nil {
 		log.Printf("WARN op=broker_close_failed err=%v", err)

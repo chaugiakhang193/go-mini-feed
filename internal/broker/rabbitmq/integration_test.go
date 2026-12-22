@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -217,4 +218,97 @@ func TestIntegrationReconnectReportsARefusal(t *testing.T) {
 	}
 	assert.Less(t, time.Since(started), 2*time.Second)
 	assert.Len(t, conns, 2, "one connection before the cut and one after")
+}
+
+// The connection is cut again and again while messages go out. Every message
+// arrives, and the first copies are in order.
+func TestIntegrationSyncDeliversEverythingAcrossCuts(t *testing.T) {
+	cfg := requireBroker(t)
+	cfg.Confirm = true
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var conns []net.Conn
+	netDial := func(network, addr string) (net.Conn, error) {
+		conn, err := amqp.DefaultDial(5*time.Second)(network, addr)
+		if err == nil {
+			conns = append(conns, conn)
+		}
+		return conn, err
+	}
+	client, err := dialWith(ctx, cfg, netDial)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.NoError(t, client.DeclareExchange(ctx, "it_confirm"))
+	ch := openQueue(t, cfg, "it_confirm", "it_confirm_q")
+
+	const n = 3000
+	for i := range n {
+		if i%1000 == 700 {
+			require.NoError(t, conns[len(conns)-1].Close())
+		}
+		require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_confirm", RoutingKey: "all", Body: []byte(strconv.Itoa(i))}))
+	}
+	require.NoError(t, client.Sync(ctx))
+
+	assert.Len(t, conns, 4, "one connection and one more after each cut")
+	next, copies := 0, 0
+	for {
+		msg, ok, err := ch.Get("it_confirm_q", true)
+		require.NoError(t, err)
+		if !ok {
+			break
+		}
+		got, err := strconv.Atoi(string(msg.Body))
+		require.NoError(t, err)
+		if got < next {
+			copies++
+			continue
+		}
+		require.Equal(t, next, got, "a message is missing")
+		next++
+	}
+	assert.Equal(t, n, next)
+	t.Logf("%d messages, %d copies", n, copies)
+}
+
+func TestIntegrationSyncReportsAMissingExchange(t *testing.T) {
+	cfg := requireBroker(t)
+	cfg.Confirm = true
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_no_such_exchange", Body: []byte("m1")}))
+
+	err = client.Sync(ctx)
+
+	var refusal *amqp.Error
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, amqp.NotFound, refusal.Code)
+}
+
+func TestIntegrationMandatoryCountsMessagesWithoutAQueue(t *testing.T) {
+	cfg := requireBroker(t)
+	cfg.Confirm, cfg.Mandatory = true, true
+	ctx := context.Background()
+	client, err := Dial(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.NoError(t, client.DeclareExchange(ctx, "it_unbound"))
+	publish := func() {
+		require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_unbound", RoutingKey: "all", Body: []byte("m1")}))
+		require.NoError(t, client.Sync(ctx))
+	}
+	publish()
+	assert.Equal(t, uint64(1), client.Returned())
+
+	ch := openQueue(t, cfg, "it_unbound", "it_unbound_q")
+	publish()
+
+	assert.Equal(t, uint64(1), client.Returned())
+	msg, ok, err := ch.Get("it_unbound_q", true)
+	require.NoError(t, err)
+	require.True(t, ok, "a confirmed message is in the queue")
+	assert.Equal(t, amqp.Persistent, msg.DeliveryMode)
 }

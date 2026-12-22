@@ -44,6 +44,13 @@ func (f *fakeBroker) DeclareExchange(_ context.Context, name string) error {
 	return nil
 }
 
+func (f *fakeBroker) Sync(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "sync")
+	return f.publishErr
+}
+
 func (f *fakeBroker) Publish(ctx context.Context, e broker.Envelope) error {
 	f.mu.Lock()
 	f.calls = append(f.calls, "publish "+e.Exchange)

@@ -108,6 +108,8 @@ func (r *recordingBroker) Publish(_ context.Context, e broker.Envelope) error {
 	return nil
 }
 
+func (r *recordingBroker) Sync(context.Context) error { return nil }
+
 func (r *recordingBroker) Close() error { return nil }
 
 // loopbackListener opens a unicast socket on 127.0.0.1 for group and returns

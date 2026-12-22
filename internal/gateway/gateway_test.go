@@ -34,6 +34,9 @@ type fakeBroker struct {
 	published  []broker.Envelope
 	declareErr error
 	publishErr error
+	// syncs lists how many envelopes had been published at each Sync.
+	syncs   []int
+	syncErr error
 
 	// release, when set, holds the first Publish until it is closed.
 	release chan struct{}
@@ -53,6 +56,16 @@ func (f *fakeBroker) DeclareExchange(_ context.Context, name string) error {
 	defer f.mu.Unlock()
 	f.declared = append(f.declared, name)
 	return f.declareErr
+}
+
+func (f *fakeBroker) Sync(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncs = append(f.syncs, len(f.published))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return f.syncErr
 }
 
 func (f *fakeBroker) Publish(ctx context.Context, e broker.Envelope) error {
@@ -323,6 +336,45 @@ func TestRunPublishesWhatIsQueuedAfterCancel(t *testing.T) {
 	assert.Equal(t, uint64(50), res.stats.Published)
 	assert.Equal(t, uint64(0), res.stats.Unpublished)
 	assert.Equal(t, uint64(50), res.stats.Packets["a"])
+}
+
+// 1200 packets wait behind a slow first publish. They go out in batches, each
+// with one wait for the broker.
+func TestRunSyncsOncePerBatch(t *testing.T) {
+	b := newFakeBroker()
+	b.release = make(chan struct{})
+	a := &fakeSource{group: "a", packets: packets("a", "a", 1200)}
+	cfg := config(map[string]Route{"a": {"ex", "k"}})
+	cfg.QueueSize = 1200
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, cfg, a)
+	waitBlocked(t, b)
+	waitSent(t, a, len(a.packets))
+
+	cancel()
+	close(b.release)
+	res := finish(t, done)
+
+	require.NoError(t, res.err)
+	assert.Equal(t, uint64(1200), res.stats.Published)
+	assert.Equal(t, uint64(1200), res.stats.Packets["a"])
+	assert.Equal(t, []int{500, 1000, 1200}, b.syncs)
+}
+
+// A packet the broker has not confirmed is not published.
+func TestRunCountsAnUnconfirmedBatchAsUnpublished(t *testing.T) {
+	b := newFakeBroker()
+	b.syncErr = errors.New("give up 3 unconfirmed messages")
+	a := &fakeSource{group: "a", packets: packets("a", "a", 3)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(map[string]Route{"a": {"ex", "k"}}), a)
+
+	waitForPublished(t, b, 3)
+	cancel()
+	res := finish(t, done)
+
+	assert.Zero(t, res.stats.Published)
+	assert.Equal(t, uint64(3), res.stats.Unpublished)
 }
 
 func TestRunGivesUpTheDrainAfterTheTimeout(t *testing.T) {
