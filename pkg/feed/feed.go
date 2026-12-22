@@ -4,7 +4,7 @@
 // Prices and values are whole currency units and sizes are shares, all as
 // integers. Seq is the sequence number (tag 34) of the packet a message was
 // made from. Delivery is at least once. A consumer that must not count a
-// message twice compares Seq.
+// message twice compares Seq and keeps the first copy.
 package feed
 
 import "time"

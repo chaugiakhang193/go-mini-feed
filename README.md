@@ -93,9 +93,9 @@ RabbitMQ  (vhost /lab)
 │        │                  → exchange demo_matched, routing key per board
 │        └─ any other type → skipped and counted
 │        ▼
-│  the processor publishes the result
+│  output goroutine  (exactly one: publishes the results of all workers in batches of at most 500 messages)
 │        ▼
-│  handled, output published if any → ack      broken message → reject         (at-least-once delivery)
+│  handled, output confirmed if any → ack      broken message → reject         (at-least-once delivery)
 │                                              └─ RabbitMQ dead-letters it: exchange demo_rejected → demo_rejected_messages
 └──────────────────────────────────────────────────────────────────────────────────────────
 │
@@ -224,7 +224,8 @@ one quote and this trade:
 
 The Go types of both messages are in `pkg/feed`. A topic exchange drops what no queue is bound for, so a consumer has
 to declare its queue before the messages come. Delivery is at least once: a message can arrive twice after a crash or a
-reconnection, and `seq` tells the copies apart.
+reconnection, and `seq` tells the copies apart. The first copy is the one to keep. A trade that is handled a second
+time has already been counted, and its `prev_cum_volume` and `side` can differ from the first copy.
 
 The log counts the messages every 10 s and at the stop:
 
@@ -275,7 +276,8 @@ holds the definitions, `redis.stock_info_db` the last book and the totals of eac
 memory and asks Redis only for an instrument it does not know, at most every 5 s per instrument. It writes in the
 background, every 100 ms, and never waits for a write. Ctrl+C writes the rest before the process ends. After a `kill
 -9` the records can be up to 100 ms old. The first trade of an instrument may then report a `prev_cum_volume` that is
-too low, or a side taken from an older book. With Redis down the processor goes on from memory, logs
+too low, or a side taken from an older book. The records can also be ahead of the output, by the trades that were
+handled and not yet published. Those come again with a `prev_cum_volume` that already includes them. With Redis down the processor goes on from memory, logs
 `WARN op=record_write_failed` once, and writes the latest state of every instrument when Redis is back.
 
 At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
@@ -379,6 +381,22 @@ go run ./labs/rabbitmq/replicaaudit -phase audit
 | `poison` | 10 messages that can never be handled, 1000 good ones behind them, prefetch 10. With a requeue the broken messages fill the prefetch, and after 3 s they have been delivered 20669 times and no good message once. With a reject and a dead letter exchange all good messages are done after 0.13 s and the 10 broken ones are in the dead letter queue. |
 | `keyorder` | 2000 messages over 4 keys. With 4 lanes (one worker each, the lane chosen by FNV-1a of the key) every key keeps its order. 60 lanes take the same time, since only 4 of them get work. One lane holding 1000 deliveries overflows, the requeued deliveries come back behind newer ones, and 950 to 964 results arrive out of order (the count varies by run). One goroutine per message is several times faster and puts most results out of order. |
 | `replicaaudit` | 6170 packets with the replica vhost closed for about 10 s in the middle. The replica gets 4120 of them, the gateway counts the other 2050 as skipped or failed, and every message the replica holds is in primary order with none extra (`verdict=ok`). |
+
+The two programs were also run through broker faults, with 400 to 500 packets per second going in:
+
+```bash
+C=go-mini-feed-rabbitmq-1
+docker stop $C && sleep 5 && docker start $C
+docker exec $C rabbitmqctl set_vm_memory_high_watermark absolute 1MB    # and back with 0.6
+docker exec $C rabbitmqctl close_all_connections --vhost /lab test
+```
+
+| Fault | Result |
+|---|---|
+| the broker stops for 5 s, 14000 packets | Both programs are back 21 s after the stop, most of it the start of the broker and the backoff. The queue of the gateway holds the packets of that time and nothing is dropped. All 14000 outputs arrive, and 2 of them twice. While they wait, the gateway uses about 12% of a core, with 400 packets per second still coming in, and the processor less than 1%. |
+| a memory alarm for 4 s | The broker stops reading from connections that publish. The gateway waits in one publish while its queue grows to 2076 packets, and `/health` answers 503. Deliveries and acknowledgements go on, since they have a connection of their own. After the alarm everything arrives once. |
+| all connections on the vhost closed, 3 times | Every connection is back after about 210 ms. There are 4 of them before and after, none is left over. All 9000 outputs arrive, and 11 of them twice. |
+| no queue bound yet | 520 packets are published, confirmed and gone. The first one is logged as `WARN op=message_unroutable`, and the counter says 520. |
 
 Background reading: RabbitMQ's guides on [publishers](https://www.rabbitmq.com/docs/publishers),
 [confirms](https://www.rabbitmq.com/docs/confirms), [dead lettering](https://www.rabbitmq.com/docs/dlx) and
