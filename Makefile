@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f deployments/docker-compose.yml
 
-.PHONY: help up down ps logs smoke config gateway processor sim fmt vet test race itest
+.PHONY: help up down ps logs smoke config gateway processor consumer sim fmt vet test race itest
 
 help: ## List available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-9s %s\n", $$1, $$2}'
@@ -31,6 +31,9 @@ gateway: ## Receive the multicast groups and publish them to RabbitMQ (needs mak
 
 processor: ## Decode the raw messages of RabbitMQ (needs make up; Ctrl+C stops)
 	go run ./cmd/feed-processor
+
+consumer: ## Pass the trades on to a Redis channel (needs make up; Ctrl+C stops)
+	go run ./cmd/feed-consumer
 
 sim: ## Send simulated market data to the multicast groups (Ctrl+C stops)
 	go run ./cmd/feed-sim -scenario stream

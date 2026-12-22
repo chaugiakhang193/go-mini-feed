@@ -1,6 +1,6 @@
 # go-mini-feed
 
-A learning project: a small market-data feed pipeline written in Go. The planned pipeline receives FIX 4.4 messages
+A learning project: a small market-data feed pipeline written in Go. The pipeline receives FIX 4.4 messages
 over UDP multicast, forwards the raw bytes through RabbitMQ, parses them into JSON and hands the results to
 downstream consumers; the status table below shows what exists today. Everything runs locally, and every
 instrument, identifier and price is synthetic.
@@ -20,11 +20,10 @@ measure what happens when they are done wrong.
 | `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ with publisher confirms |
 | `feed-sim` (exchange simulator) | done |
 | `feed-processor` | consumes the raw queue with manual acknowledgements, handles it on one partition per instrument and publishes trades and quotes as JSON; its records survive a restart in Redis |
-| `feed-consumer` | planned |
+| `feed-consumer` | a downstream consumer: adds the Unix time to each trade and publishes it on a Redis channel |
 
-## Target architecture
+## Architecture
 
-Components marked *planned* in the status table do not exist yet; the diagram is the design they are built against.
 Sizes come from `configs/config.yaml`.
 
 ```
@@ -104,6 +103,7 @@ RabbitMQ  (vhost /lab)
 │ exchange demo_bid_offer  ◄── JSON quotes
 │        ▼
 Downstream consumers declare their own queues and bind the routing keys they need
+│        e.g. feed-consumer: queue LAB_demo_trades_all → add unix_time → Redis PUBLISH match
 ```
 
 ## Design notes
@@ -227,7 +227,24 @@ to declare its queue before the messages come. Delivery is at least once: a mess
 reconnection, and `seq` tells the copies apart. The first copy is the one to keep. A trade that is handled a second
 time has already been counted, and its `prev_cum_volume` and `side` can differ from the first copy.
 
-The log counts the messages every 10 s and at the stop:
+`feed-consumer` is an example of such a consumer. It adds `unix_time`, the time of the trade in milliseconds, leaves out
+copies and publishes each trade on the Redis channel `match`:
+
+```bash
+make consumer                                         # third terminal
+docker exec -it go-mini-feed-redis-1 redis-cli subscribe match
+go run ./cmd/feed-sim -scenario one-tick
+```
+
+`unix_time` comes from `time` and not from the clock of the consumer, which would be wrong for a feed that is played
+again. `-board main` binds a second queue, `LAB_demo_trades_main`, to one routing key. A durable queue keeps its old
+bindings, and a filter changed on the same queue would let the old boards through. A trade is acknowledged after the
+`PUBLISH`, and while Redis is down the trades wait in the queue. Redis
+[Pub/Sub](https://redis.io/docs/latest/develop/pubsub/) itself delivers at most once, to those who are subscribed at
+that moment, and does not separate the numbered databases. A queue without its consumer keeps filling up, so delete
+it after trying this.
+
+The log of the processor counts the messages every 10 s and at the stop:
 
 ```
 op=processor_stopped received=10047 acked=10047 requeued=0 rejected=0 unsettled=0 published=10000 skipped=27 type.0=7 type.W=20 type.X=10000 type.d=20 stop_ms=0
