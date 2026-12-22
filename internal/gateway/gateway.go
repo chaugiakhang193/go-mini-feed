@@ -52,6 +52,8 @@ type Config struct {
 	QueueSize    int
 	DrainTimeout time.Duration
 	Routes       map[string]Route
+	// Meter shows the counts while Run is running. It may be nil.
+	Meter *Meter
 }
 
 // Stats is what a Run did. Packets counts the packets that reached the
@@ -96,10 +98,11 @@ func Run(ctx context.Context, b broker.Broker, cfg Config, sources []Source) (St
 		groups[i] = s.Group()
 	}
 	out := make(chan multicast.Packet, cfg.QueueSize)
+	cfg.Meter.start(sources, func() int { return len(out) }, cfg.QueueSize)
 	pubCtx, pubCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer pubCancel()
 	publisherDone := make(chan Stats, 1)
-	go func() { publisherDone <- publish(pubCtx, b, cfg.Routes, sources, groups, out) }()
+	go func() { publisherDone <- publish(pubCtx, b, cfg.Routes, cfg.Meter, sources, groups, out) }()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -178,7 +181,7 @@ func declareExchanges(ctx context.Context, b broker.Broker, routes map[string]Ro
 // drop of a group is logged once as a warning. The periodic line carries the
 // total. The ticker is read between publishes. A publish that waits for the
 // broker delays both lines until it returns.
-func publish(ctx context.Context, b broker.Broker, routes map[string]Route, sources []Source, groups []string, out <-chan multicast.Packet) Stats {
+func publish(ctx context.Context, b broker.Broker, routes map[string]Route, meter *Meter, sources []Source, groups []string, out <-chan multicast.Packet) Stats {
 	stats := Stats{Packets: make(map[string]uint64, len(groups))}
 	for _, g := range groups {
 		stats.Packets[g] = 0
@@ -216,14 +219,14 @@ func publish(ctx context.Context, b broker.Broker, routes map[string]Route, sour
 				}
 				p, more = next(out)
 			}
-			if sent == 0 {
-				continue
+			if sent > 0 {
+				if err := b.Sync(ctx); err != nil {
+					abandon(sent, err)
+				} else {
+					stats.Published += sent
+				}
 			}
-			if err := b.Sync(ctx); err != nil {
-				abandon(sent, err)
-			} else {
-				stats.Published += sent
-			}
+			meter.update(stats)
 		case <-ticker.C:
 			dropped := droppedByGroup(sources)
 			warnFull(full, dropped)

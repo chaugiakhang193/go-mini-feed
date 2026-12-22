@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -375,6 +376,55 @@ func TestRunCountsAnUnconfirmedBatchAsUnpublished(t *testing.T) {
 
 	assert.Zero(t, res.stats.Published)
 	assert.Equal(t, uint64(3), res.stats.Unpublished)
+}
+
+// The counts can be read while the publisher waits for the broker.
+func TestMeterShowsARunningGateway(t *testing.T) {
+	b := newFakeBroker()
+	a := &fakeSource{group: "a", packets: packets("a", "a", 3), dropped: 9}
+	idle := &fakeSource{group: "idle"}
+	cfg := config(map[string]Route{"a": {"ex", "k"}, "idle": {"ex", "k"}})
+	cfg.Meter = &Meter{}
+	assert.Empty(t, scrape(t, cfg.Meter), "nothing to show before Run")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, cfg, a, idle)
+
+	require.Eventually(t, func() bool {
+		return scrape(t, cfg.Meter)["feed_gateway_published_total"] == 3
+	}, 5*time.Second, time.Millisecond)
+
+	assert.Equal(t, map[string]float64{
+		"feed_gateway_packets_total a":    3,
+		"feed_gateway_packets_total idle": 0,
+		"feed_gateway_dropped_total a":    9,
+		"feed_gateway_dropped_total idle": 0,
+		"feed_gateway_published_total":    3,
+		"feed_gateway_unpublished_total":  0,
+		"feed_gateway_queue_length":       0,
+		"feed_gateway_queue_capacity":     float64(cfg.QueueSize),
+	}, scrape(t, cfg.Meter))
+	cancel()
+	finish(t, done)
+}
+
+// scrape returns the values of m as "<name> <label value>".
+func scrape(t *testing.T, m *Meter) map[string]float64 {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(m.Metrics()))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	values := make(map[string]float64)
+	for _, f := range families {
+		for _, metric := range f.GetMetric() {
+			key := f.GetName()
+			for _, l := range metric.GetLabel() {
+				key += " " + l.GetValue()
+			}
+			values[key] = metric.GetCounter().GetValue() + metric.GetGauge().GetValue()
+		}
+	}
+	return values
 }
 
 func TestRunGivesUpTheDrainAfterTheTimeout(t *testing.T) {

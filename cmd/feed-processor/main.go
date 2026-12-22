@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
 	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
+	"github.com/chaugiakhang193/go-mini-feed/internal/monitor"
 	"github.com/chaugiakhang193/go-mini-feed/internal/processor"
 	"github.com/chaugiakhang193/go-mini-feed/internal/refstore"
 )
@@ -41,6 +43,7 @@ const drainTimeout = 3 * time.Second
 func main() {
 	configPath := flag.String("config", "configs/config.yaml", "application config (structure file)")
 	envFile := flag.String("env-file", ".env", "optional dotenv file loaded into the environment")
+	httpAddr := flag.String("http", "127.0.0.1:9465", "address of /metrics and /health")
 	flag.Parse()
 
 	// Variables already set in the environment win over the file.
@@ -62,13 +65,14 @@ func main() {
 	// then ends the process without the drain.
 	context.AfterFunc(ctx, stop)
 
-	if err := run(ctx, app, env); err != nil {
+	if err := run(ctx, app, env, *httpAddr); err != nil {
 		log.Fatalf("op=processor_failed err=%v", err)
 	}
 }
 
-// run processes the input queue until ctx ends or a connection fails.
-func run(ctx context.Context, app *config.App, env *config.Env) error {
+// run processes the input queue until ctx ends or the broker refuses a
+// connection or an output.
+func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string) error {
 	// The records are written until the workers have returned, and this Close
 	// comes after them.
 	store := refstore.Open(refstore.Config{
@@ -122,8 +126,28 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 		DrainTimeout:    drainTimeout,
 		NewHandlers:     func(int) map[string]processor.Handler { return handlers(app, store) },
 	})
+
+	// While the processor subscribes again, current is still the lost consumer
+	// and its check fails.
+	var current atomic.Pointer[rabbitmq.Consumer]
+	current.Store(in)
+	mon, err := monitor.Start(httpAddr, monitor.Checks{
+		"input":  func() error { return current.Load().Health() },
+		"output": out.Health,
+	}, p.Metrics())
+	if err != nil {
+		in.Close()
+		return err
+	}
+	defer mon.Close()
+
 	return p.Serve(ctx, in, func(ctx context.Context) (processor.Connection, error) {
-		return rabbitmq.RedialConsumer(ctx, input, inputQueue(app))
+		next, err := rabbitmq.RedialConsumer(ctx, input, inputQueue(app))
+		if err != nil {
+			return nil, err
+		}
+		current.Store(next)
+		return next, nil
 	}, out)
 }
 

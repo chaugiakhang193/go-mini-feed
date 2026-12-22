@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker/multiplexer"
@@ -27,6 +28,7 @@ import (
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/gateway"
 	"github.com/chaugiakhang193/go-mini-feed/internal/logger"
+	"github.com/chaugiakhang193/go-mini-feed/internal/monitor"
 	"github.com/chaugiakhang193/go-mini-feed/internal/multicast"
 )
 
@@ -46,6 +48,7 @@ func main() {
 	configPath := flag.String("config", "configs/config.yaml", "application config (structure file)")
 	multicastPath := flag.String("multicast", "configs/multicast/demo.yaml", "multicast group file; its name is the market type")
 	envFile := flag.String("env-file", ".env", "optional dotenv file loaded into the environment")
+	httpAddr := flag.String("http", "127.0.0.1:9464", "address of /metrics and /health")
 	printOnly := flag.Bool("print-config", false, "print the resolved configuration and exit")
 	flag.Parse()
 
@@ -121,6 +124,14 @@ func main() {
 		b = multiplexer.New(client, replicas, multiplexer.Config{QueueSize: app.Multiplexer.QueueSize})
 	}
 
+	meter := &gateway.Meter{}
+	mon, err := monitor.Start(*httpAddr, monitor.Checks{"broker": client.Health}, meter.Metrics(), clientMetrics(client))
+	if err != nil {
+		b.Close()
+		log.Fatalf("op=monitor_start_failed err=%v", err)
+	}
+	defer mon.Close()
+
 	raw := logger.NewRaw(app.Gateway.RawLog.Dir, mc.Market, app.Gateway.RawLog.QueueSize)
 	sources, conns, err := join(mc, ifi, app.Gateway, raw)
 	if err != nil {
@@ -134,6 +145,7 @@ func main() {
 		QueueSize:    app.Gateway.QueueSize,
 		DrainTimeout: drainTimeout,
 		Routes:       routes(mc),
+		Meter:        meter,
 	}
 	_, runErr := gateway.Run(ctx, b, cfg, sources)
 	// Run returns after every listener has stopped. Nothing records any more,
@@ -151,6 +163,14 @@ func main() {
 		closeAll(conns)
 		log.Fatalf("op=gateway_failed err=%v", err)
 	}
+}
+
+// clientMetrics returns the counts only the client of the primary knows.
+func clientMetrics(client *rabbitmq.Client) prometheus.Collector {
+	unroutable := monitor.Counter("feed_gateway_unroutable_total", "Packets the broker returned because no queue is bound for them.")
+	return monitor.Snapshot([]monitor.Family{unroutable}, func(emit monitor.Emit) {
+		emit(unroutable, float64(client.Returned()))
+	})
 }
 
 // dialReplicas connects to every replica vhost with the host and credentials

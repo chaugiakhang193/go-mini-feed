@@ -144,7 +144,7 @@ Downstream consumers declare their own queues and bind the routing keys they nee
 | YAML | structure that is the same on every machine: exchanges, queues, sizes, partitions, Redis DB numbers | `configs/config.yaml` |
 | YAML, one file per market | multicast groups; **the file name is the market type** | `configs/multicast/<market>.yaml` |
 | Environment | values that differ per machine: hosts, ports, credentials, the NIC address for multicast | `.env` (copy of `.env.example`) |
-| Flags | values that differ per run | `--config`, `--multicast`, `--env-file` |
+| Flags | values that differ per run | `--config`, `--multicast`, `--env-file`, `--http` |
 
 Unknown YAML keys, a second YAML document, non-multicast addresses and duplicate groups are rejected at start-up.
 Loading stops at the first file that fails to decode; validating a decoded file reports all of its problems at once. Adding a market means adding `configs/multicast/<market>.yaml` and running
@@ -242,6 +242,21 @@ an argument cannot be changed on a queue that exists. A stack that was started b
 type without a handler. A `35=X` packet that arrives without its definition has no symbol. It is acknowledged and
 counted as `dropped.no_definition`. A few of them are normal when prices follow the definitions at once. The two kinds
 come from different multicast groups, and nothing orders one group behind another. `unsettled` messages got no answer and the broker delivers them again.
+
+Both programs serve `/metrics` in the Prometheus text format and `/health` as JSON, the gateway on `127.0.0.1:9464`
+and the processor on `127.0.0.1:9465` (`--http` changes the address, and a second gateway for another market needs one
+of its own):
+
+```bash
+curl -s localhost:9464/metrics | grep ^feed_
+curl -s localhost:9465/health       # {"status":"ok"}
+```
+
+`/health` answers 503 while a connection to the broker is gone or the broker
+[blocks publishers](https://www.rabbitmq.com/docs/connection-blocked), and names the connection. Redis is not part of
+it, since the processor works without Redis. The replicas are not either, since the gateway never waits for them.
+`feed_gateway_queue_length` shows a broker that falls behind before a packet is dropped,
+`feed_gateway_dropped_total` the packets lost after that and `feed_gateway_unroutable_total` a queue that is missing.
 
 On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most 3 seconds, and whatever is
 left returns to the queue. A processor that is killed loses nothing from the queue either: every message without an
