@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -117,17 +119,30 @@ func handleX(h Handler) Config {
 }
 
 // output is a broker.Broker that records into the same log as the answers, as
-// "publish <body>". It has no lock. The race detector reports two publishes at
-// the same time.
+// "publish <body>" and "sync ". It has no lock. The race detector reports two
+// publishes at the same time.
 type output struct {
-	log   *answers
-	err   error
-	calls int
+	log     *answers
+	err     error
+	syncErr error
+	calls   int
+	// syncDelay is how long the broker takes for its confirms.
+	syncDelay time.Duration
 }
 
 func (o *output) DeclareExchange(context.Context, string) error { return nil }
-func (o *output) Sync(context.Context) error                    { return nil }
 func (o *output) Close() error                                  { return nil }
+
+func (o *output) Sync(ctx context.Context) error {
+	time.Sleep(o.syncDelay)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if o.syncErr != nil {
+		return o.syncErr
+	}
+	return o.log.add("sync", "")
+}
 
 func (o *output) Publish(ctx context.Context, e broker.Envelope) error {
 	o.calls++
@@ -222,7 +237,7 @@ func TestRunRequeuesWhenAPartitionIsFull(t *testing.T) {
 		return nil
 	})
 
-	stats, err := Run(context.Background(), src, nil, cfg)
+	stats, err := Run(context.Background(), src, &output{log: &answers{}}, cfg)
 
 	require.NoError(t, err)
 	checkSum(t, stats)
@@ -256,7 +271,7 @@ func TestRunLeavesTheRestAfterTheDrainTimeout(t *testing.T) {
 func TestRunReturnsTheErrorOfTheSource(t *testing.T) {
 	lost := errors.New("connection lost")
 
-	stats, err := Run(context.Background(), &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, err: lost}, nil, config())
+	stats, err := Run(context.Background(), &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, err: lost}, &output{log: &answers{}}, config())
 
 	assert.ErrorIs(t, err, lost)
 	checkSum(t, stats)
@@ -272,8 +287,8 @@ func TestRunCountsAnAnswerThatWasNotSentAsUnsettled(t *testing.T) {
 	assert.Equal(t, uint64(1), stats.Unsettled)
 }
 
-// An output is published before its message is acknowledged.
-func TestRunPublishesBeforeItAcks(t *testing.T) {
+// A message is acknowledged after the broker has confirmed all of its outputs.
+func TestRunAcksWhatTheBrokerHasConfirmed(t *testing.T) {
 	a := &answers{}
 	cfg := handleX(func(msg fix.Message) (Result, error) {
 		seq, _ := msg.Get(fix.TagMsgSeqNum)
@@ -292,14 +307,52 @@ func TestRunPublishesBeforeItAcks(t *testing.T) {
 	require.NoError(t, err)
 	checkSum(t, stats)
 	assert.Equal(t, uint64(4), stats.Published)
-	assert.Equal(t, []string{
-		"publish one of 1", "publish two of 1", "ack XX01#1",
-		"publish one of 2", "publish two of 2", "ack XX01#2",
-	}, a.list)
+	// How many messages share a sync depends on the timing.
+	published, confirmed := map[string]bool{}, map[string]bool{}
+	for _, line := range a.list {
+		switch kind, id, _ := strings.Cut(line, " "); kind {
+		case "publish":
+			published[id] = true
+		case "sync":
+			maps.Copy(confirmed, published)
+		case "ack":
+			_, seq, _ := strings.Cut(id, "#")
+			assert.True(t, confirmed["one of "+seq] && confirmed["two of "+seq], "%s too early in %q", line, a.list)
+		}
+	}
+	assert.Subset(t, a.list, []string{"ack XX01#1", "ack XX01#2"})
 }
 
-// Workers of all partitions publish through one broker that has no lock.
-func TestRunPublishesFromOneWorkerAtATime(t *testing.T) {
+// The broker takes 20 ms for the first confirm. The messages that are handled
+// meanwhile share the next ones.
+func TestRunConfirmsInBatches(t *testing.T) {
+	a := &answers{}
+	cfg := handleX(func(fix.Message) (Result, error) {
+		return Result{Outputs: []broker.Envelope{{}}}, nil
+	})
+	cfg.PartitionBuffer = 1201
+	src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+		for i := range 1201 {
+			deliver(tick(t, "XX01", i, a))
+		}
+		return nil
+	})
+
+	stats, err := Run(context.Background(), src, &output{log: a, syncDelay: 20 * time.Millisecond}, cfg)
+
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1201), stats.Acked)
+	syncs := 0
+	for _, line := range a.list {
+		if line == "sync " {
+			syncs++
+		}
+	}
+	assert.Less(t, syncs, 100)
+}
+
+// The outputs of all partitions go through one broker that has no lock.
+func TestRunPublishesFromOneGoroutine(t *testing.T) {
 	a := &answers{}
 	cfg := handleX(func(fix.Message) (Result, error) {
 		return Result{Outputs: []broker.Envelope{{Body: []byte("x")}}}, nil
@@ -338,6 +391,53 @@ func TestRunStopsWhenAnOutputIsRefused(t *testing.T) {
 	checkSum(t, stats)
 	assert.Equal(t, uint64(2), stats.Unsettled)
 	assert.Empty(t, a.list, "the messages stay in the queue")
+}
+
+// Without a confirm the messages may be lost, and they stay in the queue.
+func TestRunStopsWhenTheOutputIsNotConfirmed(t *testing.T) {
+	a := &answers{}
+	lost := errors.New("give up 1 unconfirmed messages")
+	cfg := handleX(func(fix.Message) (Result, error) {
+		return Result{Outputs: []broker.Envelope{{Exchange: "trades"}}}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stats, err := Run(ctx, &queue{messages: []broker.Message{tick(t, "XX01", 1, a)}}, &output{log: a, syncErr: lost}, cfg)
+
+	assert.ErrorIs(t, err, lost)
+	require.NoError(t, ctx.Err(), "Run waited for its context")
+	assert.Equal(t, uint64(1), stats.Unsettled)
+	assert.Zero(t, stats.Published)
+	assert.Equal(t, []string{"publish "}, a.list)
+}
+
+// The handler has counted the message. Its output has to go out although the
+// answer for the message cannot.
+func TestRunPublishesWhatWasHandledWhenTheSourceFails(t *testing.T) {
+	a := &answers{}
+	inHandler, release := make(chan struct{}), make(chan struct{})
+	cfg := handleX(func(msg fix.Message) (Result, error) {
+		seq, _ := msg.Get(fix.TagMsgSeqNum)
+		if seq == "1" {
+			close(inHandler)
+			<-release
+		}
+		return Result{Outputs: []broker.Envelope{{Body: []byte(seq)}}}, nil
+	})
+	src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+		deliver(tick(t, "XX01", 1, a))
+		deliver(tick(t, "XX01", 2, a))
+		<-inHandler
+		time.AfterFunc(50*time.Millisecond, func() { close(release) })
+		return errors.New("connection lost")
+	})
+
+	stats, err := Run(context.Background(), src, &output{log: a}, cfg)
+
+	assert.ErrorContains(t, err, "connection lost")
+	assert.Equal(t, []string{"publish 1", "sync ", "ack XX01#1"}, a.list)
+	assert.Equal(t, uint64(1), stats.Unsettled, "message 2 was never handled")
 }
 
 // A refusal while the queued messages are drained is still an error.

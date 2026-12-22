@@ -67,7 +67,7 @@ type Config struct {
 // Acked, Requeued, Rejected and Unsettled.
 type Stats struct {
 	Received uint64
-	// Acked messages were handled, and their outputs are published.
+	// Acked messages were handled, and the broker has confirmed their outputs.
 	Acked uint64
 	// Requeued messages found their partition full and went back to the queue.
 	Requeued uint64
@@ -77,7 +77,7 @@ type Stats struct {
 	// connection was gone. The broker delivers them again.
 	Unsettled uint64
 
-	// Published counts the outputs.
+	// Published counts the confirmed outputs.
 	Published uint64
 	// Skipped messages have a type without a handler. They are acked.
 	Skipped uint64
@@ -93,32 +93,41 @@ type Stats struct {
 //
 // The calling goroutine receives the messages. For each one it reads tag 48
 // from the raw bytes, picks the partition and never waits for it. The worker
-// of the partition decodes the message, publishes its outputs and then
-// acknowledges it. A process that dies in between leaves the message without
+// of the partition decodes and handles the message. One goroutine publishes
+// the outputs of all workers and acknowledges a message after out has
+// confirmed them. A process that dies in between leaves the message without
 // an answer. The broker delivers it again, and an output that was already
 // published is published twice.
 //
-// out is used by one worker at a time. While it waits for its broker every
-// worker waits, and the prefetch stops the source.
+// While out waits for its broker, unanswered messages pile up to the
+// prefetch, and the source gets no more.
 //
 // An output that out refuses ends Run with the error. The message keeps its
 // place in the queue. A requeue would only bring it back to be refused again.
 //
 // When ctx ends, the workers still handle what is queued for at most
 // cfg.DrainTimeout. When src fails, no answer can reach the broker any more
-// and the queued messages are left alone.
+// and the queued messages are left alone. The outputs of the messages that
+// were handled before still go out. The handlers have already counted them.
 func Run(ctx context.Context, src Source, out broker.Broker, cfg Config) (Stats, error) {
-	// The workers outlive ctx during the drain.
-	workCtx, stopWork := context.WithCancel(context.WithoutCancel(ctx))
+	// The workers and the output outlive ctx during the drain.
+	outCtx, stopOutput := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopOutput()
+	workCtx, stopWork := context.WithCancel(outCtx)
 	defer stopWork()
 
 	srcCtx, stopSource := context.WithCancel(ctx)
 	defer stopSource()
 
-	p := &processor{out: out, stop: func() {
+	p := &processor{out: out, outgoing: make(chan handled, maxBatch), stop: func() {
 		stopSource()
-		stopWork()
+		stopOutput()
 	}}
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		p.publishLoop(outCtx)
+	}()
 	p.pool = partition.New(cfg.Partitions, cfg.PartitionBuffer, func(i int) func(broker.Message) {
 		handlers := cfg.NewHandlers(i)
 		return func(m broker.Message) { p.handle(workCtx, handlers, m) }
@@ -137,28 +146,30 @@ func Run(ctx context.Context, src Source, out broker.Broker, cfg Config) (Stats,
 	if err != nil {
 		stopWork()
 	}
-	drain := time.AfterFunc(cfg.DrainTimeout, stopWork)
+	drain := time.AfterFunc(cfg.DrainTimeout, stopOutput)
+	// The workers write to outgoing until Close returns.
 	p.pool.Close()
+	close(p.outgoing)
+	<-published
 	drain.Stop()
 
 	stats := p.stats()
 	log.Printf("op=processor_stopped %s stop_ms=%d", stats, time.Since(stopping).Milliseconds())
-	// The workers have returned. Nothing writes failure any more.
+	// The output has returned. Nothing writes failure any more.
 	return stats, errors.Join(err, p.failure)
 }
 
 // processor is the state of one Run. dispatch runs on the goroutine of the
-// source, handle on the workers and report on its own.
+// source, handle on the workers, and publishLoop and report on their own.
 type processor struct {
 	pool *partition.Pool[broker.Message]
-	// stop ends the source and the workers after a failure of out.
-	stop     func()
-	failOnce sync.Once
-	failure  error
-
-	// publishing guards out. A rabbitmq.Client is not safe for concurrent use.
-	publishing sync.Mutex
-	out        broker.Broker
+	// outgoing takes the handled messages from the workers to publishLoop.
+	outgoing chan handled
+	out      broker.Broker
+	// stop ends everything after a failure of out, which publishLoop keeps in
+	// failure.
+	stop    func()
+	failure error
 
 	received  atomic.Uint64
 	acked     atomic.Uint64
@@ -210,8 +221,9 @@ func (p *processor) dispatch(m broker.Message) {
 	p.settle(m.Requeue, &p.requeued)
 }
 
-// handle decodes m, runs the handler of its type, publishes the outputs and
-// answers the broker. Once ctx has ended, m is left without an answer.
+// handle decodes m and runs the handler of its type. A message with outputs
+// goes on to publishLoop, any other is answered here. Once ctx has ended, m is
+// left without an answer.
 func (p *processor) handle(ctx context.Context, handlers map[string]Handler, m broker.Message) {
 	if ctx.Err() != nil {
 		p.unsettled.Add(1)
@@ -238,34 +250,19 @@ func (p *processor) handle(ctx context.Context, handlers map[string]Handler, m b
 	if result.Dropped != "" && p.dropped.add(result.Dropped) == 1 {
 		log.Printf("WARN op=message_dropped reason=%s type=%s", result.Dropped, msgType)
 	}
-	for _, e := range result.Outputs {
-		if err := p.publish(ctx, e); err != nil {
-			p.unsettled.Add(1)
-			// The end of ctx is a stop and not a failure of the broker.
-			if ctx.Err() == nil {
-				p.fail(fmt.Errorf("publish to %s: %w", e.Exchange, err))
-			}
-			return
-		}
+	if len(result.Outputs) == 0 {
+		p.settle(m.Ack, &p.acked)
+		return
 	}
-	p.settle(m.Ack, &p.acked)
+	// publishLoop empties the channel to the end. The send cannot hang.
+	p.outgoing <- handled{message: m, outputs: result.Outputs}
 }
 
-// fail keeps the first failure of out for Run to return and stops the
-// processor.
+// fail stops the processor and makes Run return err. Nothing is published
+// after the first failure.
 func (p *processor) fail(err error) {
-	p.failOnce.Do(func() { p.failure = err })
+	p.failure = err
 	p.stop()
-}
-
-func (p *processor) publish(ctx context.Context, e broker.Envelope) error {
-	p.publishing.Lock()
-	defer p.publishing.Unlock()
-	if err := p.out.Publish(ctx, e); err != nil {
-		return err
-	}
-	p.published.Add(1)
-	return nil
 }
 
 // reject tells the broker to drop m. The bytes will not get better, and a

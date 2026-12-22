@@ -86,7 +86,9 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 		log.Printf("WARN op=store_unavailable addr=%s effect=records stay in memory until it is back err=%v", env.RedisAddr, err)
 	}
 
-	out, err := rabbitmq.Dial(ctx, connection(app, env, outputConnectionName))
+	output := connection(app, env, outputConnectionName)
+	output.Confirm = true
+	out, err := rabbitmq.Dial(ctx, output)
 	if err != nil {
 		return err
 	}
