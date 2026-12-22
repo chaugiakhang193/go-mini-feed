@@ -104,16 +104,20 @@ func TestConsumerStopsWithDeliveriesWaiting(t *testing.T) {
 	for range cap(in.deliveries) {
 		in.deliveries <- amqp.Delivery{}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	calls := 0
+	// A select with both cases ready takes the right one half of the time. One
+	// run would not tell it from a check of ctx.
+	for range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
 
-	err := consumerOn(in).Run(ctx, func(broker.Message) {
-		calls++
-		cancel()
-	})
+		err := consumerOn(in).Run(ctx, func(broker.Message) {
+			calls++
+			cancel()
+		})
 
-	require.NoError(t, err)
-	assert.Equal(t, 1, calls)
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+	}
 }
 
 func TestConsumerReportsWhyTheSubscriptionEnded(t *testing.T) {
