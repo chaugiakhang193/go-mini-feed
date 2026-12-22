@@ -398,7 +398,7 @@ func TestCancelDuringTheTCPConnect(t *testing.T) {
 // Closing the raw connection takes 100 ms. stop returns only after that.
 func TestWatchStopWaitsForTheAbort(t *testing.T) {
 	raw := &fakeRawConn{delay: 100 * time.Millisecond}
-	c := &Client{raw: raw}
+	c := &Client{link: link{raw: raw}}
 	ctx, cancel := context.WithCancel(context.Background())
 	stop := c.watch(ctx)
 

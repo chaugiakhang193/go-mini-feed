@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/url"
 	"slices"
-	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -27,16 +26,6 @@ const (
 	minBackoff = 200 * time.Millisecond
 	maxBackoff = 5 * time.Second
 )
-
-// dialTimeout bounds the TCP connect and, with a deadline on the socket, the
-// AMQP handshake. The library clears the deadline once the handshake is done.
-// It is the timeout the library applies when it opens the connection itself.
-const dialTimeout = 30 * time.Second
-
-// closeTimeout bounds the wait for the broker to confirm a close. A broker
-// that has not answered connection.close by then has its TCP connection
-// closed.
-const closeTimeout = 2 * time.Second
 
 // Config says where and how to connect.
 type Config struct {
@@ -67,8 +56,6 @@ type session struct {
 // once the message is written to the socket.
 //
 // A Client is not safe for concurrent use. The gateway has one publisher.
-// abort is the exception. The goroutine of context.AfterFunc runs it while
-// the caller may be opening the next connection, and mu orders the two.
 type Client struct {
 	dial      func(ctx context.Context) (*session, error)
 	wait      func(ctx context.Context, d time.Duration) error
@@ -76,10 +63,7 @@ type Client struct {
 	exchanges []string
 	vhost     string
 	closed    bool
-
-	// raw is the latest TCP connection. abort closes it.
-	mu  sync.Mutex
-	raw net.Conn
+	link
 }
 
 // Dial connects once. A broker that is down is an error here, and Dial does
@@ -115,70 +99,11 @@ func dialWith(ctx context.Context, cfg Config, netDial func(network, addr string
 	return c, nil
 }
 
-// track returns netDial wrapped so that the connection it opens is the one
-// abort closes. When ctx ends during the connect, abort runs while raw is
-// still the previous connection. The new one is checked against ctx under
-// the lock and closed when ctx has ended.
-func (c *Client) track(ctx context.Context, netDial func(network, addr string) (net.Conn, error)) func(network, addr string) (net.Conn, error) {
-	return func(network, addr string) (net.Conn, error) {
-		conn, err := dialTCP(ctx, network, addr, netDial)
-		if err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		c.raw = conn
-		return conn, nil
-	}
-}
-
-// dialTCP opens the TCP connection. A nil netDial opens it the way the
-// library does on its own. The connect is bounded by dialTimeout, and the
-// socket gets a deadline of dialTimeout for the handshake. The library
-// clears that deadline once the handshake is done. Unlike the library, the
-// connect follows ctx.
-func dialTCP(ctx context.Context, network, addr string, netDial func(network, addr string) (net.Conn, error)) (net.Conn, error) {
-	if netDial != nil {
-		return netDial(network, addr)
-	}
-	dialer := net.Dialer{Timeout: dialTimeout}
-	conn, err := dialer.DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, err
-	}
-	if err := conn.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
-}
-
-// connect opens a connection and a channel. It returns the error of ctx when
-// ctx ends first.
+// connect opens a session. It returns the error of ctx when ctx ends first.
 func connect(ctx context.Context, cfg Config, uri string, netDial func(network, addr string) (net.Conn, error)) (*session, error) {
-	fail := func(err error) (*session, error) {
-		// abort leaves the library with a socket error. The error of ctx is
-		// what the caller needs to see.
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return nil, fmt.Errorf("dial %s:%d vhost %s: %w", cfg.Host, cfg.Port, cfg.VHost, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return fail(err)
-	}
-	conn, err := amqp.DialConfig(uri, cfg.amqpConfig(netDial))
+	conn, ch, err := open(ctx, cfg, uri, netDial)
 	if err != nil {
-		return fail(err)
-	}
-	ch, err := conn.Channel()
-	if err != nil {
-		conn.Close()
-		return fail(err)
+		return nil, err
 	}
 	return &session{conn: conn, ch: ch}, nil
 }
@@ -378,33 +303,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// watch closes the connection when ctx ends. stop ends the watch. It returns
-// once an abort that has already started has finished. An abort that ran
-// later would close the connection that the next call, with another ctx, has
-// just opened.
-func (c *Client) watch(ctx context.Context) (stop func()) {
-	done := make(chan struct{})
-	unregister := context.AfterFunc(ctx, func() {
-		defer close(done)
-		c.abort()
-	})
-	return func() {
-		if !unregister() {
-			<-done
-		}
-	}
-}
-
-// abort closes the latest TCP connection. The library then returns from
-// every call that waits for the broker or writes to the socket.
-func (c *Client) abort() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.raw != nil {
-		c.raw.Close()
-	}
-}
-
 // Close closes the connection and ends reconnection. Publish returns
 // amqp.ErrClosed afterwards. A connection the broker or the network already
 // closed counts as closed, and so does a connection that a cancelled context
@@ -419,21 +317,7 @@ func (c *Client) Close() error {
 	if c.sess == nil {
 		return nil
 	}
-	// The library has no timeout of its own for connection.close-ok. The timer
-	// closes the TCP connection, and the library returns an error.
-	timer := time.AfterFunc(closeTimeout, c.abort)
-	err := c.sess.conn.Close()
-	timedOut := !timer.Stop()
+	conn := c.sess.conn
 	c.sess = nil
-	if timedOut && err != nil {
-		return fmt.Errorf("broker did not confirm the close within %s: %w", closeTimeout, err)
-	}
-	// Only abort closes the TCP connection. The timer case has returned above.
-	// Here net.ErrClosed means a cancelled context cut the connection. The
-	// library shuts that connection down on a goroutine of its own. Close can
-	// run before that goroutine finishes.
-	if errors.Is(err, amqp.ErrClosed) || errors.Is(err, net.ErrClosed) {
-		return nil
-	}
-	return err
+	return c.closeConn(conn)
 }
