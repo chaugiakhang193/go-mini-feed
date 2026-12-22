@@ -324,6 +324,7 @@ go run ./labs/rabbitmq/unroutable
 go run ./labs/rabbitmq/confirms -n 1000
 go run ./labs/rabbitmq/retrylimit -scenario xdeath
 go run ./labs/rabbitmq/retrylimit -scenario limit
+go run ./labs/rabbitmq/poison
 
 # keyorder seeds the input queue, runs the pool, then audits the results per key
 go run ./labs/rabbitmq/keyorder -phase seed
@@ -346,6 +347,7 @@ go run ./labs/rabbitmq/replicaaudit -phase audit
 | `confirms` | Waiting for each confirm is far slower than collecting the confirms at the end. An unroutable message is still acked; with `mandatory` the broker also returns it with code 312. A full queue set to `reject-publish` answers with a nack. |
 | `durability` | In a durable classic queue the transient messages are gone after the restart and the persistent ones remain. A quorum queue keeps both. |
 | `retrylimit` | A consumer can stop retrying by counting rejections in the `x-death` header. A quorum queue with `x-delivery-limit` dead-letters a message returned with `basic.reject`, but keeps redelivering one returned with `basic.nack`. |
+| `poison` | 10 messages that can never be handled, 1000 good ones behind them, prefetch 10. With a requeue the broken messages fill the prefetch, and after 3 s they have been delivered 20669 times and no good message once. With a reject and a dead letter exchange all good messages are done after 0.13 s and the 10 broken ones are in the dead letter queue. |
 | `keyorder` | 2000 messages over 4 keys. With 4 lanes (one worker each, the lane chosen by FNV-1a of the key) every key keeps its order. 60 lanes take the same time, since only 4 of them get work. One lane holding 1000 deliveries overflows, the requeued deliveries come back behind newer ones, and 950 to 964 results arrive out of order (the count varies by run). One goroutine per message is several times faster and puts most results out of order. |
 | `replicaaudit` | 6170 packets with the replica vhost closed for about 10 s in the middle. The replica gets 4120 of them, the gateway counts the other 2050 as skipped or failed, and every message the replica holds is in primary order with none extra (`verdict=ok`). |
 
@@ -362,6 +364,19 @@ go test -v ./labs/fixtraps
 
 An order book with six entries parsed into a map keeps one price, the last ask, and every level looks like an ask.
 Searching for `83=` in a message without tag 83 returns the value of LocationID (`283`).
+
+`labs/feedtraps` needs no stack either. It does the same for three mistakes in reading market data, next to the
+tracker of the processor:
+
+```bash
+go test -v ./labs/feedtraps
+```
+
+A book is not known by its number of entries. Near a price limit one side has fewer levels, and three entries are not
+the six of a full book. MDEntryType (tag 269) says what an entry is. A time of day does not belong to the date on the
+clock of the receiver. That is wrong for a recorded packet that is replayed and for a packet read just after midnight.
+A sum of the trades a receiver has seen misses every lost packet. TotalVolumeTraded (tag 387) does not, and
+`cum_volume - prev_cum_volume - volume` is the volume that got lost.
 
 `labs/mcastdump` needs no stack either. It joins the four groups of `configs/multicast/demo.yaml` and prints every
 datagram on one line with the group, the length, tag 34 and the message, SOH shown as `|`. Start it first, then the
@@ -447,6 +462,7 @@ internal/sim/              synthetic market: instruments, packets, order books, 
 pkg/feed/                  JSON messages the processor publishes, importable by consumers
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder
+labs/feedtraps/            mistakes in reading books, times and totals next to the tracker
 labs/mcastdump/            prints the datagrams of the multicast groups as they arrive
 labs/backpressure/         packet loss behind a slow publisher and at shutdown, without a broker
 configs/                   config.yaml and one multicast file per market
