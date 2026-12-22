@@ -54,6 +54,9 @@ type Store struct {
 	mu      sync.Mutex
 	pending batch
 
+	reads  outage
+	writes outage
+
 	stop      context.CancelFunc
 	done      chan struct{} // closed when the writer has returned
 	closeOnce sync.Once
@@ -80,9 +83,18 @@ func newBatch() batch {
 	return batch{definitions: make(map[string]instrument.Definition), days: make(map[string]savedDay)}
 }
 
+// quiet drops the log lines of the Redis library. It writes one per failed
+// dial, which is ten a second while Redis is down. The Store reports an
+// outage once.
+type quiet struct{}
+
+func (quiet) Printf(context.Context, string, ...any) {}
+
 // Open returns a Store and starts its writer. It does not wait for Redis. The
-// caller has to Close the Store.
+// caller has to Close the Store. Open silences the logger of the Redis library
+// for the whole process.
 func Open(cfg Config) *Store {
+	redis.SetLogger(quiet{})
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Store{
 		definitions: newClient(cfg, cfg.DefinitionDB),
@@ -124,7 +136,13 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Load reads the record of key. A day that belongs to another definition is
 // left out.
-func (s *Store) Load(key instrument.Key) (instrument.Record, bool, error) {
+func (s *Store) Load(key instrument.Key) (instrument.Record, bool) {
+	r, ok, err := s.load(key)
+	s.reads.observe("record_read", err)
+	return r, ok
+}
+
+func (s *Store) load(key instrument.Key) (instrument.Record, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 
@@ -188,12 +206,10 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
-// writeLoop writes the pending records every writeInterval until ctx ends. It
-// logs the first failure of an outage and the write that ends it.
+// writeLoop writes the pending records every writeInterval until ctx ends.
 func (s *Store) writeLoop(ctx context.Context) {
 	ticker := time.NewTicker(writeInterval)
 	defer ticker.Stop()
-	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -204,17 +220,29 @@ func (s *Store) writeLoop(ctx context.Context) {
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
 		err := s.write(writeCtx)
 		cancel()
-		if err != nil {
-			failures++
-			if failures == 1 {
-				log.Printf("WARN op=record_write_failed action=keep_and_retry err=%v", err)
-			}
-			continue
+		s.writes.observe("record_write", err)
+	}
+}
+
+// outage logs the first of a series of failures and the call that ends the
+// series.
+type outage struct {
+	mu       sync.Mutex
+	failures int
+}
+
+func (o *outage) observe(op string, err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	switch {
+	case err != nil:
+		o.failures++
+		if o.failures == 1 {
+			log.Printf("WARN op=%s_failed err=%v", op, err)
 		}
-		if failures > 0 {
-			log.Printf("op=record_write_recovered failures=%d", failures)
-			failures = 0
-		}
+	case o.failures > 0:
+		log.Printf("op=%s_recovered failures=%d", op, o.failures)
+		o.failures = 0
 	}
 }
 

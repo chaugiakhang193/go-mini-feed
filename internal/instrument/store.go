@@ -54,8 +54,9 @@ type Book struct {
 // own goroutines.
 type Store interface {
 	// Load returns the record of key and whether there is one. The caller
-	// waits for the answer.
-	Load(key Key) (Record, bool, error)
+	// waits for the answer. A Store that cannot read the record reports the
+	// failure itself and returns false.
+	Load(key Key) (Record, bool)
 	// SaveDefinition and SaveDay take the new state of a record and return
 	// without waiting for the write. Only the latest state counts.
 	SaveDefinition(key Key, r Record)
@@ -65,6 +66,6 @@ type Store interface {
 // noStore has no records and forgets what it is given.
 type noStore struct{}
 
-func (noStore) Load(Key) (Record, bool, error) { return Record{}, false, nil }
-func (noStore) SaveDefinition(Key, Record)     {}
-func (noStore) SaveDay(Key, Record)            {}
+func (noStore) Load(Key) (Record, bool)    { return Record{}, false }
+func (noStore) SaveDefinition(Key, Record) {}
+func (noStore) SaveDay(Key, Record)        {}

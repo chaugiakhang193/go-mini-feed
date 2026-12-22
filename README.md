@@ -232,7 +232,8 @@ op=processor_stopped received=10047 acked=10047 requeued=0 rejected=0 unsettled=
 `received` is the sum of the next four. `rejected` messages are not valid FIX or lack a field the handler needs. They
 are dropped instead of requeued, since the same bytes would fail again and come back forever. `skipped` messages have a
 type without a handler. A `35=X` packet that arrives without its definition has no symbol. It is acknowledged and
-counted as `dropped.no_definition`. `unsettled` messages got no answer and the broker delivers them again.
+counted as `dropped.no_definition`. A few of them are normal when prices follow the definitions at once. The two kinds
+come from different multicast groups, and nothing orders one group behind another. `unsettled` messages got no answer and the broker delivers them again.
 
 On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most 3 seconds, and whatever is
 left returns to the queue. A processor that is killed loses nothing from the queue either: every message without an

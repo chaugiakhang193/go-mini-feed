@@ -1,8 +1,12 @@
 package refstore
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -49,7 +53,7 @@ func save(s *Store, r instrument.Record) {
 func eventuallyLoads(t *testing.T, s *Store, want instrument.Record) {
 	t.Helper()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		got, ok, err := s.Load(key)
+		got, ok, err := s.load(key)
 		assert.NoError(c, err)
 		assert.True(c, ok)
 		assert.Equal(c, want, got)
@@ -79,14 +83,14 @@ func TestCloseWritesWhatIsPending(t *testing.T) {
 	require.NoError(t, first.Close())
 	require.NoError(t, first.Close(), "a second Close")
 
-	got, ok, err := open(t, server.Addr()).Load(key)
+	got, ok, err := open(t, server.Addr()).load(key)
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, record(25000), got)
 }
 
 func TestLoadOfAnUnknownKey(t *testing.T) {
-	_, ok, err := open(t, miniredis.RunT(t).Addr()).Load(key)
+	_, ok, err := open(t, miniredis.RunT(t).Addr()).load(key)
 
 	assert.NoError(t, err)
 	assert.False(t, ok)
@@ -105,17 +109,38 @@ func TestLoadLeavesOutTheDayOfAnotherDefinition(t *testing.T) {
 	second.SaveDefinition(key, today)
 	require.NoError(t, second.Close())
 
-	got, ok, err := open(t, server.Addr()).Load(key)
+	got, ok, err := open(t, server.Addr()).load(key)
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, today, got)
+}
+
+func TestAnOutageIsLoggedOnce(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	server := miniredis.RunT(t)
+	s := &Store{definitions: newClient(Config{Addr: server.Addr()}, 1), days: newClient(Config{Addr: server.Addr()}, 2)}
+	defer func() { _ = s.definitions.Close(); _ = s.days.Close() }()
+
+	server.Close()
+	for range 3 {
+		_, ok := s.Load(key)
+		assert.False(t, ok)
+	}
+	require.NoError(t, server.Restart())
+	s.Load(key)
+	s.Load(key)
+
+	assert.Equal(t, 1, strings.Count(logged.String(), "WARN op=record_read_failed"))
+	assert.Equal(t, 1, strings.Count(logged.String(), "op=record_read_recovered failures=3"))
 }
 
 func TestLoadReportsARecordThatIsNoJSON(t *testing.T) {
 	server := miniredis.RunT(t)
 	require.NoError(t, server.DB(1).Set("MAIN:XX000000AAA1", "{"))
 
-	_, ok, err := open(t, server.Addr()).Load(key)
+	_, ok, err := open(t, server.Addr()).load(key)
 
 	assert.False(t, ok)
 	assert.ErrorContains(t, err, "decode MAIN:XX000000AAA1 from db 1")
@@ -135,7 +160,7 @@ func TestRecordsSurviveAnOutageOfRedis(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	first.SaveDay(key, record(25100))
 	assert.Error(t, first.write(context.Background()))
-	_, _, err := first.Load(key)
+	_, _, err := first.load(key)
 	assert.Error(t, err)
 	assert.Error(t, first.Ping(context.Background()))
 
@@ -163,13 +188,13 @@ func TestAFailedWriteDoesNotUndoANewerSave(t *testing.T) {
 
 	save(s, record(25000))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		got, ok, err := s.Load(key)
+		got, ok, err := s.load(key)
 		assert.NoError(c, err)
 		assert.True(c, ok)
 		assert.NotZero(c, got.Day.Last)
 	}, 5*time.Second, 10*time.Millisecond)
 
-	got, _, err := s.Load(key)
+	got, _, err := s.load(key)
 	require.NoError(t, err)
 	assert.Equal(t, int64(25100), got.Day.Last)
 }
@@ -187,7 +212,7 @@ func TestLoadGivesUpOnASilentServer(t *testing.T) {
 	})
 
 	start := time.Now()
-	_, _, err := s.Load(key)
+	_, _, err := s.load(key)
 
 	assert.Error(t, err)
 	assert.Less(t, time.Since(start), 4*callTimeout)
@@ -212,7 +237,7 @@ func TestConcurrentSaves(t *testing.T) {
 
 	after := open(t, server.Addr())
 	for i := range 8 {
-		got, ok, err := after.Load(instrument.Key{SecurityID: fmt.Sprint(i), Board: "MAIN"})
+		got, ok, err := after.load(instrument.Key{SecurityID: fmt.Sprint(i), Board: "MAIN"})
 		require.NoError(t, err)
 		require.True(t, ok)
 		assert.Equal(t, int64(499), got.Day.Last)

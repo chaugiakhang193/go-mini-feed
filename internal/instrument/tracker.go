@@ -6,8 +6,6 @@ package instrument
 
 import (
 	"encoding/json"
-	"log"
-	"sync"
 	"time"
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
@@ -51,8 +49,6 @@ type Tracker struct {
 	// missing holds when an instrument was last looked up without success.
 	missing map[Key]time.Time
 	now     func() time.Time
-
-	warnLoad sync.Once
 }
 
 // NewTracker returns a Tracker that knows what is in store. With a nil store
@@ -100,13 +96,8 @@ func (t *Tracker) lookup(key Key) *Record {
 	if at, ok := t.missing[key]; ok && t.now().Sub(at) < loadRetry {
 		return nil
 	}
-	r, ok, err := t.store.Load(key)
-	if err != nil {
-		t.warnLoad.Do(func() {
-			log.Printf("WARN op=record_load_failed security_id=%s board=%s err=%v", key.SecurityID, key.Board, err)
-		})
-	}
-	if err != nil || !ok {
+	r, ok := t.store.Load(key)
+	if !ok {
 		t.missing[key] = t.now()
 		return nil
 	}

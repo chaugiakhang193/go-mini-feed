@@ -2,7 +2,6 @@ package instrument
 
 import (
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -48,7 +47,6 @@ func definitionAt(t *testing.T, sent time.Time) fix.Message {
 // memory is a Store that keeps the records in a map.
 type memory struct {
 	records map[Key]Record
-	err     error
 	loads   int
 	// saves lists the calls of the two Save methods.
 	saves []string
@@ -56,13 +54,10 @@ type memory struct {
 
 func newMemory() *memory { return &memory{records: make(map[Key]Record)} }
 
-func (m *memory) Load(key Key) (Record, bool, error) {
+func (m *memory) Load(key Key) (Record, bool) {
 	m.loads++
-	if m.err != nil {
-		return Record{}, false, m.err
-	}
 	r, ok := m.records[key]
-	return r, ok, nil
+	return r, ok
 }
 
 func (m *memory) SaveDefinition(key Key, r Record) {
@@ -429,7 +424,6 @@ func TestANewTrackerContinuesFromTheStore(t *testing.T) {
 
 func TestLookupsOfAnUnknownInstrumentAreSpacedOut(t *testing.T) {
 	store := newMemory()
-	store.err = errors.New("connection refused")
 	tr := NewTracker(topics, store)
 	now := at
 	tr.now = func() time.Time { return now }
