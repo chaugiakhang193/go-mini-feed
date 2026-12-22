@@ -21,9 +21,13 @@ import (
 	"github.com/chaugiakhang193/go-mini-feed/internal/processor"
 )
 
-// inputConnectionName is the name the broker shows for the connection that
-// consumes, and the consumer tag on it.
-const inputConnectionName = "feed-processor-in"
+// The names the broker shows for the two connections. The first is also the
+// consumer tag. RabbitMQ blocks a connection that publishes too fast, and
+// acknowledgements on the same connection would wait with it.
+const (
+	inputConnectionName  = "feed-processor-in"
+	outputConnectionName = "feed-processor-out"
+)
 
 // drainTimeout bounds how long the workers keep handling what is queued after
 // Ctrl+C. The broker delivers the messages left after that again.
@@ -58,19 +62,28 @@ func main() {
 	}
 }
 
-// run consumes the input queue until ctx ends or the connection is lost.
+// run processes the input queue until ctx ends or a connection fails.
 func run(ctx context.Context, app *config.App, env *config.Env) error {
-	in, err := rabbitmq.DialConsumer(ctx, rabbitmq.Config{
-		Host:     env.RabbitMQHost,
-		Port:     env.RabbitMQPort,
-		User:     env.RabbitMQUser,
-		Password: env.RabbitMQPassword,
-		VHost:    app.RabbitMQ.VHost,
-		Name:     inputConnectionName,
-	}, inputQueue(app))
+	out, err := rabbitmq.Dial(ctx, connection(app, env, outputConnectionName))
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err := out.Close(); err != nil {
+			log.Printf("WARN op=publisher_close_failed err=%v", err)
+		}
+	}()
+	in, err := rabbitmq.DialConsumer(ctx, connection(app, env, inputConnectionName), inputQueue(app))
+	if err != nil {
+		return err
+	}
+	// The answers of the workers go through this connection. It closes after
+	// processor.Run has returned and the last answer is sent.
+	defer func() {
+		if err := in.Close(); err != nil {
+			log.Printf("WARN op=consumer_close_failed err=%v", err)
+		}
+	}()
 	log.Printf("op=consumer_connected host=%s port=%d vhost=%s queue=%s prefetch=%d partitions=%d",
 		env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, app.RabbitMQ.InputQueue,
 		app.RabbitMQ.Prefetch, app.Processor.Partitions)
@@ -79,17 +92,25 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 			app.RabbitMQ.Prefetch, app.Processor.PartitionBuffer)
 	}
 
-	_, runErr := processor.Run(ctx, in, processor.Config{
+	_, err = processor.Run(ctx, in, out, processor.Config{
 		Partitions:      app.Processor.Partitions,
 		PartitionBuffer: app.Processor.PartitionBuffer,
 		DrainTimeout:    drainTimeout,
+		NewHandlers:     func(int) map[string]processor.Handler { return nil },
 	})
-	// The answers of the workers go through this connection. It closes after
-	// the last one.
-	if err := in.Close(); err != nil {
-		log.Printf("WARN op=consumer_close_failed err=%v", err)
+	return err
+}
+
+// connection returns the settings of one connection to the processor's vhost.
+func connection(app *config.App, env *config.Env, name string) rabbitmq.Config {
+	return rabbitmq.Config{
+		Host:     env.RabbitMQHost,
+		Port:     env.RabbitMQPort,
+		User:     env.RabbitMQUser,
+		Password: env.RabbitMQPassword,
+		VHost:    app.RabbitMQ.VHost,
+		Name:     name,
 	}
-	return runErr
 }
 
 // inputQueue is the queue of the processor. It gets every message of the raw

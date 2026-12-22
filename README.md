@@ -212,7 +212,7 @@ The processor decodes every message on the partition of its instrument and ackno
 counts the messages by FIX type every 10 s and at the stop:
 
 ```
-op=processor_stopped received=10070 acked=10070 requeued=0 rejected=0 unsettled=0 type.0=10 type.W=40 type.X=10000 type.d=20 stop_ms=0
+op=processor_stopped received=10070 acked=10070 requeued=0 rejected=0 unsettled=0 published=0 skipped=10070 type.0=10 type.W=40 type.X=10000 type.d=20 stop_ms=0
 ```
 
 `received` is the sum of the next four. `rejected` messages are not valid FIX, and they are dropped instead of

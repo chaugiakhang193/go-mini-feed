@@ -101,7 +101,42 @@ func tick(t *testing.T, id string, seq int, a *answers) broker.Message {
 }
 
 func config() Config {
-	return Config{Partitions: 4, PartitionBuffer: 1000, DrainTimeout: 5 * time.Second}
+	return Config{
+		Partitions:      4,
+		PartitionBuffer: 1000,
+		DrainTimeout:    5 * time.Second,
+		NewHandlers:     func(int) map[string]Handler { return nil },
+	}
+}
+
+// handleX returns a config whose handler for 35=X is h.
+func handleX(h Handler) Config {
+	cfg := config()
+	cfg.NewHandlers = func(int) map[string]Handler { return map[string]Handler{"X": h} }
+	return cfg
+}
+
+// output is a broker.Broker that records into the same log as the answers, as
+// "publish <body>". It has no lock. The race detector reports two publishes at
+// the same time.
+type output struct {
+	log   *answers
+	err   error
+	calls int
+}
+
+func (o *output) DeclareExchange(context.Context, string) error { return nil }
+func (o *output) Close() error                                  { return nil }
+
+func (o *output) Publish(ctx context.Context, e broker.Envelope) error {
+	o.calls++
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if o.err != nil {
+		return o.err
+	}
+	return o.log.add("publish", string(e.Body))
 }
 
 // runUntilSent runs the processor and ends its context once every message has
@@ -115,7 +150,7 @@ func runUntilSent(t *testing.T, q *queue, cfg Config) (Stats, error) {
 		<-q.sent
 		cancel()
 	}()
-	return Run(ctx, q, cfg)
+	return Run(ctx, q, &output{log: &answers{}}, cfg)
 }
 
 func checkSum(t *testing.T, s Stats) {
@@ -186,7 +221,7 @@ func TestRunRequeuesWhenAPartitionIsFull(t *testing.T) {
 		return nil
 	})
 
-	stats, err := Run(context.Background(), src, cfg)
+	stats, err := Run(context.Background(), src, nil, cfg)
 
 	require.NoError(t, err)
 	checkSum(t, stats)
@@ -220,7 +255,7 @@ func TestRunLeavesTheRestAfterTheDrainTimeout(t *testing.T) {
 func TestRunReturnsTheErrorOfTheSource(t *testing.T) {
 	lost := errors.New("connection lost")
 
-	stats, err := Run(context.Background(), &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, err: lost}, config())
+	stats, err := Run(context.Background(), &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, err: lost}, nil, config())
 
 	assert.ErrorIs(t, err, lost)
 	checkSum(t, stats)
@@ -236,8 +271,128 @@ func TestRunCountsAnAnswerThatWasNotSentAsUnsettled(t *testing.T) {
 	assert.Equal(t, uint64(1), stats.Unsettled)
 }
 
-func TestStatsStringSortsTheTypes(t *testing.T) {
-	s := Stats{Received: 6, Acked: 3, Requeued: 1, Rejected: 1, Unsettled: 1, Types: map[string]uint64{"d": 1, "X": 2}}
+// An output is published before its message is acknowledged.
+func TestRunPublishesBeforeItAcks(t *testing.T) {
+	a := &answers{}
+	cfg := handleX(func(msg fix.Message) (Result, error) {
+		seq, _ := msg.Get(fix.TagMsgSeqNum)
+		return Result{Outputs: []broker.Envelope{{Body: []byte("one of " + seq)}, {Body: []byte("two of " + seq)}}}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+		deliver(tick(t, "XX01", 1, a))
+		deliver(tick(t, "XX01", 2, a))
+		cancel()
+		return nil
+	})
 
-	assert.Equal(t, "received=6 acked=3 requeued=1 rejected=1 unsettled=1 type.X=2 type.d=1", s.String())
+	stats, err := Run(ctx, src, &output{log: a}, cfg)
+
+	require.NoError(t, err)
+	checkSum(t, stats)
+	assert.Equal(t, uint64(4), stats.Published)
+	assert.Equal(t, []string{
+		"publish one of 1", "publish two of 1", "ack XX01#1",
+		"publish one of 2", "publish two of 2", "ack XX01#2",
+	}, a.list)
+}
+
+// Workers of all partitions publish through one broker that has no lock.
+func TestRunPublishesFromOneWorkerAtATime(t *testing.T) {
+	a := &answers{}
+	cfg := handleX(func(fix.Message) (Result, error) {
+		return Result{Outputs: []broker.Envelope{{Body: []byte("x")}}}, nil
+	})
+	const n = 400
+	out := &output{log: a}
+	src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+		for i := range n {
+			deliver(tick(t, fmt.Sprintf("XX%02d", i%16), i, a))
+		}
+		return nil
+	})
+
+	stats, err := Run(context.Background(), src, out, cfg)
+
+	require.NoError(t, err)
+	assert.Equal(t, uint64(n), stats.Published)
+	assert.Equal(t, n, out.calls)
+}
+
+// The queue would bring a refused output back forever.
+func TestRunStopsWhenAnOutputIsRefused(t *testing.T) {
+	a := &answers{}
+	refused := errors.New("access refused")
+	cfg := handleX(func(fix.Message) (Result, error) {
+		return Result{Outputs: []broker.Envelope{{Exchange: "trades"}}}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stats, err := Run(ctx, &queue{messages: []broker.Message{tick(t, "XX01", 1, a), tick(t, "XX01", 2, a)}}, &output{err: refused}, cfg)
+
+	assert.ErrorIs(t, err, refused)
+	assert.ErrorContains(t, err, "publish to trades")
+	require.NoError(t, ctx.Err(), "Run waited for its context")
+	checkSum(t, stats)
+	assert.Equal(t, uint64(2), stats.Unsettled)
+	assert.Empty(t, a.list, "the messages stay in the queue")
+}
+
+// A refusal while the queued messages are drained is still an error.
+func TestRunReportsARefusalDuringTheDrain(t *testing.T) {
+	refused := errors.New("access refused")
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := handleX(func(fix.Message) (Result, error) {
+		<-ctx.Done()
+		return Result{Outputs: []broker.Envelope{{Exchange: "trades"}}}, nil
+	})
+	src := &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, sent: make(chan struct{})}
+	go func() {
+		<-src.sent
+		cancel()
+	}()
+
+	_, err := Run(ctx, src, &output{err: refused}, cfg)
+
+	assert.ErrorIs(t, err, refused)
+}
+
+func TestRunCountsWhatHasNoOutput(t *testing.T) {
+	a := &answers{}
+	cfg := handleX(func(msg fix.Message) (Result, error) {
+		switch seq, _ := msg.Get(fix.TagMsgSeqNum); seq {
+		case "1":
+			return Result{Dropped: "no_definition"}, nil
+		case "2":
+			return Result{}, errors.New("tag 270 is missing")
+		default:
+			return Result{}, nil
+		}
+	})
+	heartbeat, err := fix.Encode("0", nil)
+	require.NoError(t, err)
+	q := &queue{messages: []broker.Message{
+		tick(t, "XX01", 1, a), tick(t, "XX01", 2, a), tick(t, "XX01", 3, a),
+		{Body: heartbeat, Settler: settler{"heartbeat", a}},
+	}}
+
+	stats, err := runUntilSent(t, q, cfg)
+
+	require.NoError(t, err)
+	checkSum(t, stats)
+	assert.ElementsMatch(t, []string{"ack XX01#1", "reject XX01#2", "ack XX01#3", "ack heartbeat"}, a.list)
+	assert.Equal(t, map[string]uint64{"no_definition": 1}, stats.Dropped)
+	assert.Equal(t, uint64(1), stats.Skipped)
+	assert.Equal(t, uint64(1), stats.Rejected)
+}
+
+func TestStatsStringSortsTheNames(t *testing.T) {
+	s := Stats{
+		Received: 6, Acked: 3, Requeued: 1, Rejected: 1, Unsettled: 1, Published: 2, Skipped: 1,
+		Dropped: map[string]uint64{"b": 1, "a": 2}, Types: map[string]uint64{"d": 1, "X": 2},
+	}
+
+	assert.Equal(t, "received=6 acked=3 requeued=1 rejected=1 unsettled=1 published=2 skipped=1"+
+		" dropped.a=2 dropped.b=1 type.X=2 type.d=1", s.String())
 }
