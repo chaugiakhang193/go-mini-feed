@@ -31,3 +31,8 @@ gateway:
 processor:
   partitions: 16
   partition_buffer: 1000
+  # Board (MarketSegmentID, tag 1300) -> routing key of its JSON messages.
+  board_keys:
+    MAIN: main
+    ODD: odd
+    PT: pt

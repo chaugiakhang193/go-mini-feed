@@ -245,7 +245,19 @@ func TestAppValidateReportsAllProblemsAtOnce(t *testing.T) {
 		"gateway.raw_log.queue_size must be > 0, got 0",
 		"processor.partitions must be > 0, got 0",
 		"processor.partition_buffer must be > 0, got 0",
+		"processor.board_keys needs at least one board",
 	}, strings.Split(err.Error(), "\n"))
+}
+
+func TestAppValidateChecksEveryBoardKey(t *testing.T) {
+	app, err := LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+	app.Processor.BoardKeys = map[string]string{"MAIN": "main", "PT": strings.Repeat("k", 256), "ODD": ""}
+
+	err = app.Validate()
+
+	assert.EqualError(t, err, "processor.board_keys.ODD is required\n"+
+		"processor.board_keys.PT is 256 bytes, the limit is 255")
 }
 
 func setRedisDB(t *testing.T, app *App, key string, db int) {

@@ -1,6 +1,7 @@
-// Command feed-processor reads the raw FIX messages the gateway publishes. It
-// declares the input queue, decodes every message on the partition of its
-// instrument and acknowledges it. The log counts the messages by type.
+// Command feed-processor turns the raw FIX messages the gateway publishes into
+// JSON. It declares the input queue and the output exchanges, handles every
+// message on the partition of its instrument, publishes the trades and the
+// quotes and then acknowledges the message.
 package main
 
 import (
@@ -18,6 +19,8 @@ import (
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker/rabbitmq"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
+	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
+	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
 	"github.com/chaugiakhang193/go-mini-feed/internal/processor"
 )
 
@@ -73,6 +76,12 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 			log.Printf("WARN op=publisher_close_failed err=%v", err)
 		}
 	}()
+	// A publish to an exchange that does not exist closes the channel.
+	for _, exchange := range []string{app.RabbitMQ.Exchanges.Matched, app.RabbitMQ.Exchanges.BidOffer} {
+		if err := out.DeclareExchange(ctx, exchange); err != nil {
+			return err
+		}
+	}
 	in, err := rabbitmq.DialConsumer(ctx, connection(app, env, inputConnectionName), inputQueue(app))
 	if err != nil {
 		return err
@@ -96,9 +105,23 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 		Partitions:      app.Processor.Partitions,
 		PartitionBuffer: app.Processor.PartitionBuffer,
 		DrainTimeout:    drainTimeout,
-		NewHandlers:     func(int) map[string]processor.Handler { return nil },
+		NewHandlers:     func(int) map[string]processor.Handler { return handlers(app) },
 	})
 	return err
+}
+
+// handlers returns the handlers of one partition. They share a Tracker of
+// their own.
+func handlers(app *config.App) map[string]processor.Handler {
+	tracker := instrument.NewTracker(instrument.Topics{
+		Trades:    app.RabbitMQ.Exchanges.Matched,
+		Quotes:    app.RabbitMQ.Exchanges.BidOffer,
+		BoardKeys: app.Processor.BoardKeys,
+	})
+	return map[string]processor.Handler{
+		fix.MsgSecurityDefinition: tracker.Define,
+		fix.MsgIncrementalRefresh: tracker.Refresh,
+	}
 }
 
 // connection returns the settings of one connection to the processor's vhost.

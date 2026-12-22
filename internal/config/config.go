@@ -60,6 +60,9 @@ type RawLog struct {
 type Processor struct {
 	Partitions      int `yaml:"partitions"`
 	PartitionBuffer int `yaml:"partition_buffer"`
+	// BoardKeys maps a board (MarketSegmentID, tag 1300) to the routing key of
+	// its output messages.
+	BoardKeys map[string]string `yaml:"board_keys"`
 }
 
 // Multicast is one market's group list. Market is not read from YAML:

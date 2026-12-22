@@ -19,7 +19,7 @@ measure what happens when they are done wrong.
 | RabbitMQ labs: unroutable messages, publisher confirms, durability across a restart, retry limits, per-key order in a worker pool | done |
 | `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ; publisher confirms planned |
 | `feed-sim` (exchange simulator) | done |
-| `feed-processor` | consumes the raw queue with manual acknowledgements and decodes on one partition per instrument; handlers and JSON output planned |
+| `feed-processor` | consumes the raw queue with manual acknowledgements, handles it on one partition per instrument and publishes trades and quotes as JSON; Redis cache planned |
 | `feed-consumer` | planned |
 
 ## Target architecture
@@ -91,11 +91,11 @@ RabbitMQ  (vhost /lab)
 │        │                  → exchange demo_bid_offer, routing key per board
 │        │     trade      → resolve the symbol, infer the aggressor side → JSON trade
 │        │                  → exchange demo_matched, routing key per board
-│        └─ W  → skipped
+│        └─ any other type → skipped and counted
 │        ▼
 │  the processor publishes the result
 │        ▼
-│  handled, output published if any → ack      failed → nack with requeue      (at-least-once delivery)
+│  handled, output published if any → ack      broken message → reject         (at-least-once delivery)
 └──────────────────────────────────────────────────────────────────────────────────────────
 │
 RabbitMQ  (vhost /lab)
@@ -208,18 +208,36 @@ make gateway                                          # second terminal
 go run ./cmd/feed-sim -scenario stream -rate 2000 -count 10000
 ```
 
-The processor decodes every message on the partition of its instrument and acknowledges it. It has no output. The log
-counts the messages by FIX type every 10 s and at the stop:
+The processor remembers each security definition (`35=d`), since the market data packets (`35=X`) name an instrument by
+its SecurityID alone. A packet with book levels becomes a quote on `demo_bid_offer`, a packet with a trade becomes a
+trade on `demo_matched`. The routing key follows the board (`processor.board_keys`). The packets do not say who started
+a trade, and the processor infers it from the book before the trade: a price at the best ask or above is a buy (`B`), a
+price at the best bid or below is a sell (`S`), and anything in between has an empty side. `-scenario one-tick` gives
+one quote and this trade:
+
+```json
+{"symbol":"AAA","board":"MAIN","session":"CONT","seq":2,"time":"2026-12-22T15:57:09.328Z","price":64000,"volume":200,"side":"B","cum_volume":200,"cum_value":12800000,"prev_cum_volume":null,"open":64000,"high":64000,"low":64000}
+```
+
+The Go types of both messages are in `pkg/feed`. A topic exchange drops what no queue is bound for, so a consumer has
+to declare its queue before the messages come. Delivery is at least once: a message can arrive twice after a crash or a
+reconnection, and `seq` tells the copies apart.
+
+The log counts the messages every 10 s and at the stop:
 
 ```
-op=processor_stopped received=10070 acked=10070 requeued=0 rejected=0 unsettled=0 published=0 skipped=10070 type.0=10 type.W=40 type.X=10000 type.d=20 stop_ms=0
+op=processor_stopped received=10047 acked=10047 requeued=0 rejected=0 unsettled=0 published=10000 skipped=27 type.0=7 type.W=20 type.X=10000 type.d=20 stop_ms=0
 ```
 
-`received` is the sum of the next four. `rejected` messages are not valid FIX, and they are dropped instead of
-requeued, since a message that cannot be decoded would come back forever. `unsettled` messages got no answer and the
-broker delivers them again. On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most
-3 seconds, and whatever is left returns to the queue. A processor that is killed loses nothing either: every message
-without an acknowledgement goes back to the queue. A lost connection ends the process with status 1.
+`received` is the sum of the next four. `rejected` messages are not valid FIX or lack a field the handler needs. They
+are dropped instead of requeued, since the same bytes would fail again and come back forever. `skipped` messages have a
+type without a handler. A `35=X` packet that arrives without its definition has no symbol. It is acknowledged and
+counted as `dropped.no_definition`. `unsettled` messages got no answer and the broker delivers them again.
+
+On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most 3 seconds, and whatever is
+left returns to the queue. A processor that is killed loses nothing from the queue either: every message without an
+acknowledgement goes back. It does lose the definitions, which live in memory. A lost connection ends the process with
+status 1.
 
 At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
 exchange for every exchange named in the group file. A broker that is down at that moment stops the start-up with
@@ -397,17 +415,18 @@ To measure a listener that waits, check out the commit that added the lab.
 
 ```
 cmd/feed-gateway/          gateway: joins the groups, raw log, publishes to RabbitMQ, shutdown on Ctrl+C
-cmd/feed-processor/        processor: consumes the raw queue, one partition per instrument
+cmd/feed-processor/        processor: raw queue in, JSON trades and quotes out, one partition per instrument
 cmd/feed-sim/              exchange simulator: flags, UDP sockets, shutdown on Ctrl+C
 internal/broker/           the Broker interface the binaries publish through
 internal/broker/rabbitmq/  RabbitMQ client: durable topic exchanges, publish, reconnect with backoff, consumer
 internal/config/           YAML + environment loading and validation
 internal/gateway/          one publisher for all listeners: routing, drain on shutdown
+internal/instrument/       per instrument state: definition, book, totals; FIX packets to JSON messages
 internal/fix/              FIX tag=value encoding, decoding and repeating groups
 internal/logger/           raw feed files per day, market and group
 internal/multicast/        interface choice, group join, receive buffer check, read loop
 internal/partition/        worker pool that keeps the order of each key
-internal/processor/        decodes the raw queue on the pool and answers the broker
+internal/processor/        runs the handlers on the pool, publishes their output and answers the broker
 internal/sim/              synthetic market: instruments, packets, order books, trades, scenarios, network faults
 pkg/feed/                  JSON messages the processor publishes, importable by consumers
 labs/rabbitmq/             RabbitMQ experiments, one program each

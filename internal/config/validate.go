@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
+	"slices"
 )
 
 // maxShortString is the byte limit for AMQP 0-9-1 short strings.
@@ -74,6 +76,17 @@ func (a *App) Validate() error {
 
 	positive("processor.partitions", a.Processor.Partitions)
 	positive("processor.partition_buffer", a.Processor.PartitionBuffer)
+	if len(a.Processor.BoardKeys) == 0 {
+		errs = append(errs, errors.New("processor.board_keys needs at least one board"))
+	}
+	for _, board := range slices.Sorted(maps.Keys(a.Processor.BoardKeys)) {
+		name := "processor.board_keys." + board
+		key := a.Processor.BoardKeys[board]
+		nonEmpty(name, key)
+		if len(key) > maxShortString {
+			errs = append(errs, fmt.Errorf("%s is %d bytes, the limit is %d", name, len(key), maxShortString))
+		}
+	}
 
 	return errors.Join(errs...)
 }
