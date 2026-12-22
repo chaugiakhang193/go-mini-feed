@@ -1,7 +1,7 @@
 // Package broker is the part of a message broker that the feed binaries use.
-// They need only three operations from it. They declare an exchange, publish
-// to it and close. The gateway does not know whether the implementation behind
-// Broker is a single RabbitMQ connection or a wrapper over several brokers.
+// Broker is the publishing side. The gateway does not know whether the
+// implementation behind it is a single RabbitMQ connection or a wrapper over
+// several brokers. Message is what a consumer receives.
 package broker
 
 import "context"
@@ -26,4 +26,28 @@ type Broker interface {
 	Publish(ctx context.Context, e Envelope) error
 	// Close releases the connection. It is safe to call more than once.
 	Close() error
+}
+
+// Settler answers the broker about one received message. Exactly one of its
+// methods has to be called, once. A message without an answer stays reserved
+// for the consumer, and the broker delivers it again when the connection of
+// the consumer closes.
+type Settler interface {
+	// Ack says the message is done. The broker deletes it.
+	Ack() error
+	// Requeue gives the message back to be delivered again. Messages that
+	// followed it may be delivered before it.
+	Requeue() error
+	// Reject says the message can never be handled. The broker drops it, or
+	// dead-letters it when the queue has a dead letter exchange.
+	Reject() error
+}
+
+// Message is one message received from a queue.
+type Message struct {
+	Body []byte
+	// Redelivered reports that the broker delivered the message before. The
+	// earlier attempt may have been handled up to its Ack.
+	Redelivered bool
+	Settler
 }
