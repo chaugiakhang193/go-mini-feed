@@ -22,19 +22,8 @@ const (
 // single levels is not supported.
 const actionNew = "0"
 
-// depth is the number of book levels kept per side.
-const depth = 3
-
-// level is one price level. A zero price means that the book has no such
-// level.
-type level struct {
-	price, size int64
-}
-
-// book is both sides of an order book, the best level first.
-type book struct {
-	bids, asks [depth]level
-}
+// Depth is the number of book levels kept per side.
+const Depth = 3
 
 // fill is one trade with the totals of the day after it.
 type fill struct {
@@ -46,12 +35,12 @@ type fill struct {
 // the packet has no entry of that kind. A zero open, high or low means that
 // the packet does not carry the price.
 type refresh struct {
-	id      id
+	key     Key
 	session string
 	seq     int64
 	at      time.Time
 
-	book            *book
+	book            *Book
 	fill            *fill
 	open, high, low int64
 }
@@ -63,7 +52,7 @@ type refresh struct {
 func readRefresh(msg fix.Message) (refresh, error) {
 	f := fieldReader{msg: msg}
 	r := refresh{
-		id:      id{security: f.text(fix.TagSecurityID), board: f.text(fix.TagMarketSegmentID)},
+		key:     f.key(),
 		session: f.text(fix.TagTradingSessionID),
 		seq:     f.integer(fix.TagMsgSeqNum),
 		at:      f.time(fix.TagTransactTime),
@@ -98,21 +87,21 @@ func (r *refresh) add(e fix.Entry) error {
 	switch kind {
 	case entryBid, entryOffer:
 		position := f.integer(fix.TagMDEntryPositionNo)
-		l := level{price: f.integer(fix.TagMDEntryPx), size: f.integer(fix.TagMDEntrySize)}
+		l := Level{Price: f.integer(fix.TagMDEntryPx), Size: f.integer(fix.TagMDEntrySize)}
 		if f.err != nil {
 			return f.err
 		}
 		if r.book == nil {
-			r.book = &book{}
+			r.book = &Book{}
 		}
-		side := &r.book.bids
+		side := &r.book.Bids
 		if kind == entryOffer {
-			side = &r.book.asks
+			side = &r.book.Asks
 		}
-		if position > depth {
+		if position > Depth {
 			return nil
 		}
-		if side[position-1].price != 0 {
+		if side[position-1].Price != 0 {
 			return fmt.Errorf("level %d of side %s appears twice", position, kind)
 		}
 		side[position-1] = l
@@ -141,6 +130,10 @@ type getter interface {
 type fieldReader struct {
 	msg getter
 	err error
+}
+
+func (f *fieldReader) key() Key {
+	return Key{SecurityID: f.text(fix.TagSecurityID), Board: f.text(fix.TagMarketSegmentID)}
 }
 
 func (f *fieldReader) text(tag int) string {

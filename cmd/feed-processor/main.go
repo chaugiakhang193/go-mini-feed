@@ -117,7 +117,7 @@ func handlers(app *config.App) map[string]processor.Handler {
 		Trades:    app.RabbitMQ.Exchanges.Matched,
 		Quotes:    app.RabbitMQ.Exchanges.BidOffer,
 		BoardKeys: app.Processor.BoardKeys,
-	})
+	}, nil)
 	return map[string]processor.Handler{
 		fix.MsgSecurityDefinition: tracker.Define,
 		fix.MsgIncrementalRefresh: tracker.Refresh,

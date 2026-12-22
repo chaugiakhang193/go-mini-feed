@@ -38,7 +38,8 @@ type Trade struct {
 	CumValue  int64 `json:"cum_value"`
 	// PrevCumVolume is the CumVolume of the trade handled before this one, and
 	// null when there was none. CumVolume - PrevCumVolume above Volume means
-	// that trades in between are missing.
+	// that trades in between are missing. A trade that is handled again finds
+	// its own total here.
 	PrevCumVolume *int64 `json:"prev_cum_volume"`
 
 	// Open is left out while the opening price of the day is not known. High

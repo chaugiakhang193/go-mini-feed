@@ -6,6 +6,9 @@ package instrument
 
 import (
 	"encoding/json"
+	"log"
+	"sync"
+	"time"
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
@@ -15,8 +18,8 @@ import (
 
 // Reasons for a packet without an output.
 const (
-	// DropNoDefinition is a 35=X packet whose instrument has had no 35=d. Its
-	// symbol is unknown.
+	// DropNoDefinition is a 35=X packet whose instrument has had no 35=d, or
+	// whose definition could not be loaded. Its symbol is unknown.
 	DropNoDefinition = "no_definition"
 	// DropUnknownBoard is a packet of a board without a routing key.
 	DropUnknownBoard = "unknown_board"
@@ -33,50 +36,83 @@ type Topics struct {
 	BoardKeys map[string]string
 }
 
-// id names an instrument on one board. The same security has a separate book
-// and separate totals on every board it trades on.
-type id struct {
-	security, board string
-}
-
-// state is what the tracker knows about one instrument. The zero values mean
-// that nothing has been seen since the definition.
-type state struct {
-	symbol string
-	book   book
-
-	traded          bool // the fields below are valid
-	last            int64
-	cumVolume       int64
-	open, high, low int64
-}
+// loadRetry is how long a Tracker takes an instrument for unknown before it
+// asks the Store again. Without it every packet of the instrument would wait
+// for a lookup.
+const loadRetry = 5 * time.Second
 
 // Tracker holds the state of a set of instruments. It has no locks. All
 // packets of an instrument have to reach the same Tracker, one at a time. The
 // partitions of the processor do that, and every partition has its own.
 type Tracker struct {
 	topics Topics
-	known  map[id]*state
+	store  Store
+	known  map[Key]*Record
+	// missing holds when an instrument was last looked up without success.
+	missing map[Key]time.Time
+	now     func() time.Time
+
+	warnLoad sync.Once
 }
 
-// NewTracker returns a Tracker that knows no instrument.
-func NewTracker(topics Topics) *Tracker {
-	return &Tracker{topics: topics, known: make(map[id]*state)}
+// NewTracker returns a Tracker that knows what is in store. With a nil store
+// it starts empty and keeps its records in memory only.
+func NewTracker(topics Topics, store Store) *Tracker {
+	if store == nil {
+		store = noStore{}
+	}
+	return &Tracker{
+		topics:  topics,
+		store:   store,
+		known:   make(map[Key]*Record),
+		missing: make(map[Key]time.Time),
+		now:     time.Now,
+	}
 }
 
 // Define handles a 35=d packet. It publishes nothing. The exchange sends one
 // definition per instrument and board before the day starts. A definition
-// that arrives again starts a new day and forgets the book, the prices and
-// the totals.
+// with another SendingTime starts a new day and forgets the book, the prices
+// and the totals. One with the same SendingTime is a copy and changes nothing.
 func (t *Tracker) Define(msg fix.Message) (processor.Result, error) {
 	f := fieldReader{msg: msg}
-	key := id{security: f.text(fix.TagSecurityID), board: f.text(fix.TagMarketSegmentID)}
-	symbol := f.text(fix.TagSymbol)
+	key := f.key()
+	definition := Definition{Symbol: f.text(fix.TagSymbol), SentAt: f.time(fix.TagSendingTime)}
 	if f.err != nil {
 		return processor.Result{}, f.err
 	}
-	t.known[key] = &state{symbol: symbol}
+	if r := t.lookup(key); r != nil && r.Definition.SentAt.Equal(definition.SentAt) {
+		return processor.Result{}, nil
+	}
+	r := &Record{Definition: definition}
+	t.known[key] = r
+	delete(t.missing, key)
+	t.store.SaveDefinition(key, *r)
 	return processor.Result{}, nil
+}
+
+// lookup returns the record of key from memory or else from the store, and
+// nil when neither has it.
+func (t *Tracker) lookup(key Key) *Record {
+	if r, ok := t.known[key]; ok {
+		return r
+	}
+	if at, ok := t.missing[key]; ok && t.now().Sub(at) < loadRetry {
+		return nil
+	}
+	r, ok, err := t.store.Load(key)
+	if err != nil {
+		t.warnLoad.Do(func() {
+			log.Printf("WARN op=record_load_failed security_id=%s board=%s err=%v", key.SecurityID, key.Board, err)
+		})
+	}
+	if err != nil || !ok {
+		t.missing[key] = t.now()
+		return nil
+	}
+	delete(t.missing, key)
+	t.known[key] = &r
+	return &r
 }
 
 // Refresh handles a 35=X packet. A packet with book levels replaces the whole
@@ -86,12 +122,12 @@ func (t *Tracker) Refresh(msg fix.Message) (processor.Result, error) {
 	if err != nil {
 		return processor.Result{}, err
 	}
-	routingKey, ok := t.topics.BoardKeys[r.id.board]
+	routingKey, ok := t.topics.BoardKeys[r.key.Board]
 	if !ok {
 		return processor.Result{Dropped: DropUnknownBoard}, nil
 	}
-	s, ok := t.known[r.id]
-	if !ok {
+	rec := t.lookup(r.key)
+	if rec == nil {
 		return processor.Result{Dropped: DropNoDefinition}, nil
 	}
 
@@ -106,63 +142,65 @@ func (t *Tracker) Refresh(msg fix.Message) (processor.Result, error) {
 	}
 	// The trade comes first. Its side depends on the book before this packet.
 	if r.fill != nil {
-		if err := add(t.topics.Trades, s.trade(r)); err != nil {
+		if err := add(t.topics.Trades, rec.trade(r)); err != nil {
 			return processor.Result{}, err
 		}
 	}
 	if r.book != nil {
-		s.book = *r.book
-		if err := add(t.topics.Quotes, s.quote(r)); err != nil {
+		rec.Day.Book = *r.book
+		if err := add(t.topics.Quotes, rec.quote(r)); err != nil {
 			return processor.Result{}, err
 		}
 	}
 	if len(out) == 0 {
 		return processor.Result{Dropped: DropNoEntries}, nil
 	}
+	t.store.SaveDay(r.key, *rec)
 	return processor.Result{Outputs: out}, nil
 }
 
-// trade applies the trade of r to s and returns its message.
-func (s *state) trade(r refresh) feed.Trade {
+// trade applies the trade of r to rec and returns its message.
+func (rec *Record) trade(r refresh) feed.Trade {
+	d := &rec.Day
 	out := feed.Trade{
-		Symbol:    s.symbol,
-		Board:     r.id.board,
+		Symbol:    rec.Definition.Symbol,
+		Board:     r.key.Board,
 		Session:   r.session,
 		Seq:       r.seq,
 		Time:      r.at,
 		Price:     r.fill.price,
 		Volume:    r.fill.size,
-		Side:      aggressor(r.fill.price, s.book),
+		Side:      aggressor(r.fill.price, d.Book),
 		CumVolume: r.fill.cumVolume,
 		CumValue:  r.fill.cumValue,
 	}
-	if s.traded {
+	if d.Traded {
 		// The total has to be copied before it is replaced below.
-		prev := s.cumVolume
+		prev := d.CumVolume
 		out.PrevCumVolume = &prev
 	} else {
-		s.high, s.low = r.fill.price, r.fill.price
+		d.High, d.Low = r.fill.price, r.fill.price
 	}
-	s.traded = true
-	s.last = r.fill.price
-	s.cumVolume = r.fill.cumVolume
+	d.Traded = true
+	d.Last = r.fill.price
+	d.CumVolume = r.fill.cumVolume
 	if r.open > 0 {
-		s.open = r.open
+		d.Open = r.open
 	}
-	s.high = max(s.high, r.fill.price, r.high)
-	s.low = min(s.low, r.fill.price)
+	d.High = max(d.High, r.fill.price, r.high)
+	d.Low = min(d.Low, r.fill.price)
 	if r.low > 0 {
-		s.low = min(s.low, r.low)
+		d.Low = min(d.Low, r.low)
 	}
-	out.Open, out.High, out.Low = s.open, s.high, s.low
+	out.Open, out.High, out.Low = d.Open, d.High, d.Low
 	return out
 }
 
 // aggressor infers the side of a trade from the book it hit. The packets do
 // not carry it. A price at the best ask or above means that a buyer started
 // the trade, and a price at the best bid or below a seller.
-func aggressor(price int64, b book) string {
-	ask, bid := b.asks[0].price, b.bids[0].price
+func aggressor(price int64, b Book) string {
+	ask, bid := b.Asks[0].Price, b.Bids[0].Price
 	switch {
 	case ask > 0 && price >= ask:
 		return feed.SideBuy
@@ -174,24 +212,24 @@ func aggressor(price int64, b book) string {
 }
 
 // quote returns the message of the current book.
-func (s *state) quote(r refresh) feed.Quote {
-	bids, asks := s.book.bids, s.book.asks
+func (rec *Record) quote(r refresh) feed.Quote {
+	bids, asks := rec.Day.Book.Bids, rec.Day.Book.Asks
 	return feed.Quote{
-		Symbol:  s.symbol,
-		Board:   r.id.board,
+		Symbol:  rec.Definition.Symbol,
+		Board:   r.key.Board,
 		Session: r.session,
 		Seq:     r.seq,
 		Time:    r.at,
 
-		Bid1Px: bids[0].price, Bid1Qty: bids[0].size,
-		Bid2Px: bids[1].price, Bid2Qty: bids[1].size,
-		Bid3Px: bids[2].price, Bid3Qty: bids[2].size,
-		Ask1Px: asks[0].price, Ask1Qty: asks[0].size,
-		Ask2Px: asks[1].price, Ask2Qty: asks[1].size,
-		Ask3Px: asks[2].price, Ask3Qty: asks[2].size,
+		Bid1Px: bids[0].Price, Bid1Qty: bids[0].Size,
+		Bid2Px: bids[1].Price, Bid2Qty: bids[1].Size,
+		Bid3Px: bids[2].Price, Bid3Qty: bids[2].Size,
+		Ask1Px: asks[0].Price, Ask1Qty: asks[0].Size,
+		Ask2Px: asks[1].Price, Ask2Qty: asks[1].Size,
+		Ask3Px: asks[2].Price, Ask3Qty: asks[2].Size,
 
-		BidTotal:  bids[0].size + bids[1].size + bids[2].size,
-		AskTotal:  asks[0].size + asks[1].size + asks[2].size,
-		LastPrice: s.last,
+		BidTotal:  bids[0].Size + bids[1].Size + bids[2].Size,
+		AskTotal:  asks[0].Size + asks[1].Size + asks[2].Size,
+		LastPrice: rec.Day.Last,
 	}
 }

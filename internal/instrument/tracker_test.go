@@ -2,6 +2,7 @@ package instrument
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -37,9 +38,41 @@ func decode(t *testing.T, raw []byte, err error) fix.Message {
 	return msg
 }
 
-func definition(t *testing.T) fix.Message {
-	raw, err := sim.SecurityDefinition(header(1), aaa)
+func definition(t *testing.T) fix.Message { return definitionAt(t, at) }
+
+func definitionAt(t *testing.T, sent time.Time) fix.Message {
+	raw, err := sim.SecurityDefinition(sim.Header{Seq: 1, SendingTime: sent}, aaa)
 	return decode(t, raw, err)
+}
+
+// memory is a Store that keeps the records in a map.
+type memory struct {
+	records map[Key]Record
+	err     error
+	loads   int
+	// saves lists the calls of the two Save methods.
+	saves []string
+}
+
+func newMemory() *memory { return &memory{records: make(map[Key]Record)} }
+
+func (m *memory) Load(key Key) (Record, bool, error) {
+	m.loads++
+	if m.err != nil {
+		return Record{}, false, m.err
+	}
+	r, ok := m.records[key]
+	return r, ok, nil
+}
+
+func (m *memory) SaveDefinition(key Key, r Record) {
+	m.saves = append(m.saves, "definition")
+	m.records[key] = r
+}
+
+func (m *memory) SaveDay(key Key, r Record) {
+	m.saves = append(m.saves, "day")
+	m.records[key] = r
 }
 
 func orderBook(t *testing.T, seq int, bids, asks []sim.Level) fix.Message {
@@ -95,9 +128,11 @@ func leveled(kind, position, price, size string) []fix.Field {
 }
 
 // defined returns a Tracker that knows aaa.
-func defined(t *testing.T) *Tracker {
+func defined(t *testing.T) *Tracker { return definedIn(t, newMemory()) }
+
+func definedIn(t *testing.T, store Store) *Tracker {
 	t.Helper()
-	tr := NewTracker(topics)
+	tr := NewTracker(topics, store)
 	res, err := tr.Define(definition(t))
 	require.NoError(t, err)
 	require.Equal(t, processor.Result{}, res, "a definition has no output")
@@ -248,7 +283,7 @@ func TestDefinitionStartsANewDay(t *testing.T) {
 	require.NoError(t, err)
 	refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000})
 
-	_, err = tr.Define(definition(t))
+	_, err = tr.Define(definitionAt(t, at.Add(24*time.Hour)))
 	require.NoError(t, err)
 	got := refreshTrade(t, tr, sim.Fill{Price: 24000, Size: 100, TotalVolume: 100, TotalValue: 2_400_000})
 
@@ -346,7 +381,76 @@ func TestRefreshRejectsBrokenPackets(t *testing.T) {
 
 func TestDefineRejectsADefinitionWithoutASymbol(t *testing.T) {
 	raw, err := fix.Encode("d", []fix.Field{{Tag: fix.TagSecurityID, Value: "XX1"}, {Tag: fix.TagMarketSegmentID, Value: "MAIN"}})
-	_, err = NewTracker(topics).Define(decode(t, raw, err))
+	_, err = NewTracker(topics, newMemory()).Define(decode(t, raw, err))
 
 	assert.ErrorContains(t, err, "tag 55 is missing")
+}
+
+// UDP can deliver a packet twice, and a broker can redeliver it.
+func TestARepeatedDefinitionKeepsTheDay(t *testing.T) {
+	store := newMemory()
+	tr := definedIn(t, store)
+	refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000})
+
+	_, err := tr.Define(definition(t))
+	require.NoError(t, err)
+	// The next processor gets the copy before it knows the instrument.
+	next := NewTracker(topics, store)
+	_, err = next.Define(definition(t))
+	require.NoError(t, err)
+
+	for name, tracker := range map[string]*Tracker{"same tracker": tr, "next processor": next} {
+		got := refreshTrade(t, tracker, sim.Fill{Price: 25000, Size: 100, TotalVolume: 200, TotalValue: 5_000_000})
+		require.NotNil(t, got.PrevCumVolume, name)
+		assert.Equal(t, int64(100), *got.PrevCumVolume, name)
+	}
+}
+
+func TestANewTrackerContinuesFromTheStore(t *testing.T) {
+	store := newMemory()
+	before := definedIn(t, store)
+	_, err := before.Refresh(orderBook(t, 2, bids, asks))
+	require.NoError(t, err)
+	refreshTrade(t, before, sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000,
+		Extras: []sim.PriceEntry{{Type: "4", Price: 25000}}})
+	assert.Equal(t, []string{"definition", "day", "day"}, store.saves)
+
+	after := NewTracker(topics, store)
+	got := refreshTrade(t, after, sim.Fill{Price: 24950, Size: 100, TotalVolume: 200, TotalValue: 4_995_000})
+	refreshTrade(t, after, sim.Fill{Price: 24950, Size: 100, TotalVolume: 300, TotalValue: 7_490_000})
+
+	assert.Equal(t, "AAA", got.Symbol)
+	assert.Equal(t, feed.SideSell, got.Side, "the book is known")
+	require.NotNil(t, got.PrevCumVolume)
+	assert.Equal(t, int64(100), *got.PrevCumVolume)
+	assert.Equal(t, [3]int64{25000, 25000, 24950}, [3]int64{got.Open, got.High, got.Low})
+	assert.Equal(t, 2, store.loads, "one per tracker, the rest comes from memory")
+}
+
+func TestLookupsOfAnUnknownInstrumentAreSpacedOut(t *testing.T) {
+	store := newMemory()
+	store.err = errors.New("connection refused")
+	tr := NewTracker(topics, store)
+	now := at
+	tr.now = func() time.Time { return now }
+	refresh := func() string {
+		res, err := tr.Refresh(orderBook(t, 2, bids, asks))
+		require.NoError(t, err)
+		return res.Dropped
+	}
+
+	for range 100 {
+		assert.Equal(t, DropNoDefinition, refresh())
+	}
+	assert.Equal(t, 1, store.loads)
+
+	now = now.Add(loadRetry)
+	assert.Equal(t, DropNoDefinition, refresh())
+	assert.Equal(t, 2, store.loads)
+
+	// A definition ends the wait at once.
+	_, err := tr.Define(definition(t))
+	require.NoError(t, err)
+	assert.Empty(t, refresh())
+	assert.Equal(t, 2, store.loads)
 }
