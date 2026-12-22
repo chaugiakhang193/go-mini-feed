@@ -204,13 +204,13 @@ again and sends the same message, until it goes through. The gateway logs one `W
 starts and one `op=broker_reconnected` with the number of attempts when it ends. While the broker is down the channel
 between the listeners and the publisher (`gateway.queue_size`) fills up. A listener never waits for room in it. It
 drops the packet and counts it per group. The raw log of the group still gets the packet. The publisher reads the
-counts every 10 s between publishes. The first drop of a group is then logged as `WARN op=queue_full group=...
-dropped=...`, and `op=packets` and `op=gateway_stopped` end with the total `dropped`. During an outage the publisher
-waits inside a publish, so the warning follows `op=broker_reconnected`. A listener that waited would stop reading its
-socket, and the kernel would drop the packets that no longer fit in the receive buffer without the gateway counting
-them (`labs/backpressure` measures both). Publishing uses neither confirms nor persistent messages: a publish that
-returns means the bytes were written to the socket, not that a queue holds the message (see [publisher
-confirms](https://www.rabbitmq.com/docs/confirms)).
+counts every 10 s between publishes. The first drop of a group is then logged as
+`WARN op=queue_full group=... dropped=...`, and `op=packets` and `op=gateway_stopped` end with the total `dropped`.
+During an outage the publisher waits inside a publish, so the warning follows `op=broker_reconnected`. A listener that
+waited would stop reading its socket, and the kernel would drop the packets that no longer fit in the receive buffer
+without the gateway counting them (`labs/backpressure` measures both). Publishing uses neither confirms nor persistent
+messages: a publish that returns means the bytes were written to the socket, not that a queue holds the message (see
+[publisher confirms](https://www.rabbitmq.com/docs/confirms)).
 
 With `multiplexer.enabled: true` the gateway also connects to every vhost under `multiplexer.replicas`, under the
 connection name `feed-gateway-replica`. A replica that cannot be reached at start-up stops the start-up like the

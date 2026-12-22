@@ -166,7 +166,7 @@ func dialReplicas(ctx context.Context, env *config.Env, cfgs []config.Replica) (
 			for _, open := range replicas {
 				open.Broker.Close()
 			}
-			return nil, fmt.Errorf("replica vhost %s: %w", r.VHost, err)
+			return nil, fmt.Errorf("replica: %w", err)
 		}
 		log.Printf("op=broker_connected host=%s port=%d vhost=%s name=%s role=replica",
 			env.RabbitMQHost, env.RabbitMQPort, r.VHost, replicaConnectionName)

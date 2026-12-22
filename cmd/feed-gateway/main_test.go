@@ -60,7 +60,8 @@ func TestDialReplicasReturnsAnErrorWithoutLogKeys(t *testing.T) {
 	_, err = dialReplicas(context.Background(), env, []config.Replica{{VHost: "/lab-replica"}})
 
 	require.Error(t, err)
-	assert.True(t, strings.HasPrefix(err.Error(), "replica vhost /lab-replica: "), err.Error())
+	assert.True(t, strings.HasPrefix(err.Error(), "replica: dial 127.0.0.1:"), err.Error())
+	assert.Equal(t, 1, strings.Count(err.Error(), "/lab-replica"), err.Error())
 	assert.NotContains(t, err.Error(), "op=")
 }
 
