@@ -33,3 +33,9 @@ const (
 	TagHighLimitPrice  = 1149
 	TagMarketSegmentID = 1300
 )
+
+// Message types (tag 35) the processor handles.
+const (
+	MsgSecurityDefinition = "d"
+	MsgIncrementalRefresh = "X"
+)

@@ -409,6 +409,7 @@ internal/multicast/        interface choice, group join, receive buffer check, r
 internal/partition/        worker pool that keeps the order of each key
 internal/processor/        decodes the raw queue on the pool and answers the broker
 internal/sim/              synthetic market: instruments, packets, order books, trades, scenarios, network faults
+pkg/feed/                  JSON messages the processor publishes, importable by consumers
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder
 labs/mcastdump/            prints the datagrams of the multicast groups as they arrive
