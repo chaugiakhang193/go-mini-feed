@@ -41,10 +41,17 @@ func formatTime(t time.Time) string {
 	return t.UTC().Format(timeLayout)
 }
 
+// timeOnlyLayout is the FIX UTCTimeOnly with milliseconds.
+const timeOnlyLayout = "15:04:05.000"
+
 // Header carries the fields every packet starts with after the framing.
 type Header struct {
 	Seq         int
 	SendingTime time.Time
+	// TimeOnly writes TransactTime (tag 60) as a time of day without a date.
+	// FIX wants a UTCTimestamp there. Feeds that send less exist, and the
+	// receiver has to find the date elsewhere.
+	TimeOnly bool
 }
 
 func (h Header) fields() []fix.Field {
@@ -105,12 +112,16 @@ func SecurityDefinition(h Header, in Instrument) ([]byte, error) {
 // marketFields are the fields that follow the header in every market data
 // packet. A 35=X or 35=W packet names its instrument by SecurityID alone, so
 // the receiver has to remember the symbol from the 35=d packet.
-func marketFields(securityID string, at time.Time) []fix.Field {
+func marketFields(h Header, securityID string, at time.Time) []fix.Field {
+	transactTime := formatTime(at)
+	if h.TimeOnly {
+		transactTime = at.UTC().Format(timeOnlyLayout)
+	}
 	return []fix.Field{
 		field(fix.TagSecurityID, securityID),
 		field(fix.TagMarketSegmentID, boardMain),
 		field(fix.TagTradingSessionID, sessionContinuous),
-		field(fix.TagTransactTime, formatTime(at)),
+		field(fix.TagTransactTime, transactTime),
 	}
 }
 
@@ -118,7 +129,7 @@ func marketFields(securityID string, at time.Time) []fix.Field {
 // ask levels. Every entry opens with MDUpdateAction.
 func OrderBook(h Header, securityID string, at time.Time, bids, asks []Level) ([]byte, error) {
 	body := h.fields()
-	body = append(body, marketFields(securityID, at)...)
+	body = append(body, marketFields(h, securityID, at)...)
 	body = append(body, intField(fix.TagNoMDEntries, int64(len(bids)+len(asks))))
 	body = appendLevels(body, true, entryBid, bids)
 	body = appendLevels(body, true, entryOffer, asks)
@@ -129,7 +140,7 @@ func OrderBook(h Header, securityID string, at time.Time, bids, asks []Level) ([
 // entry has no MDUpdateAction and opens with MDEntryType.
 func Snapshot(h Header, securityID string, at time.Time, bids, asks []Level) ([]byte, error) {
 	body := h.fields()
-	body = append(body, marketFields(securityID, at)...)
+	body = append(body, marketFields(h, securityID, at)...)
 	body = append(body, intField(fix.TagNoMDEntries, int64(len(bids)+len(asks))))
 	body = appendLevels(body, false, entryBid, bids)
 	body = appendLevels(body, false, entryOffer, asks)
@@ -158,7 +169,7 @@ func appendLevels(body []fix.Field, withAction bool, entryType string, levels []
 // follow it when fill.Extras lists them.
 func Trade(h Header, securityID string, at time.Time, fill Fill) ([]byte, error) {
 	body := h.fields()
-	body = append(body, marketFields(securityID, at)...)
+	body = append(body, marketFields(h, securityID, at)...)
 	body = append(body,
 		intField(fix.TagTotalVolumeTraded, fill.TotalVolume),
 		intField(fix.TagGrossTradeAmt, fill.TotalValue),

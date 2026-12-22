@@ -39,6 +39,7 @@ type options struct {
 	drop      float64
 	dup       float64
 	reorder   float64
+	timeOnly  bool
 }
 
 func defaultOptions() options {
@@ -64,6 +65,7 @@ func main() {
 	flag.Float64Var(&o.drop, "drop", o.drop, "probability that a packet is lost, 0..1")
 	flag.Float64Var(&o.dup, "dup", o.dup, "probability that a packet is delivered twice, 0..1")
 	flag.Float64Var(&o.reorder, "reorder", o.reorder, "probability that a packet arrives behind the next one, 0..1")
+	flag.BoolVar(&o.timeOnly, "time-only", o.timeOnly, "send TransactTime (tag 60) without its date")
 	flag.Parse()
 
 	if err := o.validate(); err != nil {
@@ -138,6 +140,7 @@ func run(ctx context.Context, o options, mc *config.Multicast) error {
 		Scenario:    sim.Scenario(o.scenario),
 		Instruments: instruments,
 		Seed:        o.seed,
+		TimeOnly:    o.timeOnly,
 		Rate:        o.rate,
 		Count:       o.count,
 		Drop:        o.drop,

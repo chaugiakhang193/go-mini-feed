@@ -176,7 +176,9 @@ go run ./cmd/feed-sim -scenario stream -count 200 -drop 0.1 -dup 0.05 -reorder 0
 
 `-drop`, `-dup` and `-reorder` make the network lose, repeat and swap packets after the sequence number (tag 34) is
 assigned, so a receiver sees gaps, repeats and out-of-order numbers. `-transport unicast` sends to `127.0.0.1` on the
-same ports instead of the groups. At the end it logs one `op=sim_done` line per packet kind with the counts.
+same ports instead of the groups. `-time-only` leaves the date out of TransactTime (tag 60), and the processor takes it
+from SendingTime (tag 52) of the same packet. At the end the simulator logs one `op=sim_done` line per packet kind with
+the counts.
 
 The gateway needs the stack. Run the steps in this order. A message published before its queue is bound has no queue
 to go to, and RabbitMQ drops it (see [unroutable messages](https://www.rabbitmq.com/docs/publishers#unroutable)).

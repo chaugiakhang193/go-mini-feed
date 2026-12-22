@@ -79,6 +79,9 @@ type Config struct {
 	SnapshotEvery  time.Duration
 	HeartbeatEvery time.Duration
 
+	// TimeOnly leaves the date out of TransactTime in every packet.
+	TimeOnly bool
+
 	// Now supplies SendingTime; time.Now when nil.
 	Now func() time.Time
 }
@@ -261,7 +264,7 @@ func (r *runner) emitSnapshots() error {
 // leaves a gap and a held one arrives out of order.
 func (r *runner) emit(kind Kind, build func(Header) ([]byte, error)) error {
 	r.seq[kind]++
-	pkt, err := build(Header{Seq: r.seq[kind], SendingTime: r.now()})
+	pkt, err := build(Header{Seq: r.seq[kind], SendingTime: r.now(), TimeOnly: r.cfg.TimeOnly})
 	if err != nil {
 		return fmt.Errorf("build %s packet: %w", kind, err)
 	}

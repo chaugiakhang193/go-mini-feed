@@ -55,7 +55,7 @@ func readRefresh(msg fix.Message) (refresh, error) {
 		key:     f.key(),
 		session: f.text(fix.TagTradingSessionID),
 		seq:     f.integer(fix.TagMsgSeqNum),
-		at:      f.time(fix.TagTransactTime),
+		at:      f.transactTime(),
 	}
 	if f.err != nil {
 		return refresh{}, f.err
@@ -170,6 +170,21 @@ func (f *fieldReader) time(tag int) time.Time {
 	t, err := fix.ParseTime(v)
 	if err != nil {
 		f.err = fmt.Errorf("tag %d: %w", tag, err)
+	}
+	return t
+}
+
+// transactTime reads tag 60. A packet may carry only the time of day there.
+// The date then comes from its SendingTime.
+func (f *fieldReader) transactTime() time.Time {
+	sent := f.time(fix.TagSendingTime)
+	v := f.text(fix.TagTransactTime)
+	if f.err != nil {
+		return time.Time{}
+	}
+	t, err := fix.ParseTimeNear(v, sent)
+	if err != nil {
+		f.err = fmt.Errorf("tag %d: %w", fix.TagTransactTime, err)
 	}
 	return t
 }

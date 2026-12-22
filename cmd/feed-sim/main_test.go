@@ -157,6 +157,20 @@ func TestRunSendsOneTickOverUnicast(t *testing.T) {
 	assert.Contains(t, logs.String(), "op=sim_done kind=heartbeat built=0")
 }
 
+func TestRunTimeOnly(t *testing.T) {
+	captureLog(t)
+	conns, mc := listenLoopback(t)
+	o := defaultOptions()
+	o.scenario = "one-tick"
+	o.transport = transportUnicast
+	o.timeOnly = true
+
+	require.NoError(t, run(context.Background(), o, mc))
+
+	transactTime, _ := readPackets(t, conns[sim.KindPrice], 1)[0].Get(fix.TagTransactTime)
+	assert.Len(t, transactTime, len("15:04:05.000"))
+}
+
 func TestRunStreamStopsAfterCount(t *testing.T) {
 	captureLog(t)
 	conns, mc := listenLoopback(t)

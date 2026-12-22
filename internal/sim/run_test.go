@@ -117,6 +117,23 @@ func TestRunOneTickSendsDefinitionBookAndTrade(t *testing.T) {
 	assert.Zero(t, stats[KindPrice].Dropped)
 }
 
+func TestRunTimeOnlyLeavesTheDateOutOfTransactTime(t *testing.T) {
+	cfg := testConfig(t, OneTick)
+	cfg.TimeOnly = true
+	cfg.Now = func() time.Time { return time.Date(2026, 3, 2, 2, 15, 30, 250_000_000, time.UTC) }
+	var rec recorder
+
+	_, err := Run(context.Background(), cfg, &rec)
+	require.NoError(t, err)
+
+	for _, msg := range decodeAll(t, rec.got)[1:] {
+		transactTime, _ := msg.Get(fix.TagTransactTime)
+		assert.Equal(t, "02:15:30.250", transactTime)
+		sendingTime, _ := msg.Get(fix.TagSendingTime)
+		assert.Equal(t, "20260302-02:15:30.250", sendingTime)
+	}
+}
+
 func TestRunStreamSendsTheRequestedNumberOfPricePackets(t *testing.T) {
 	cfg := testConfig(t, Stream)
 	cfg.Count = 50

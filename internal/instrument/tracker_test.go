@@ -88,6 +88,7 @@ func packet(t *testing.T, head map[int]string, count string, entries ...fix.Fiel
 	var fields []fix.Field
 	for _, f := range []fix.Field{
 		{Tag: fix.TagMsgSeqNum, Value: "9"},
+		{Tag: fix.TagSendingTime, Value: "20260302-02:15:30"},
 		{Tag: fix.TagSecurityID, Value: aaa.SecurityID},
 		{Tag: fix.TagMarketSegmentID, Value: "MAIN"},
 		{Tag: fix.TagTradingSessionID, Value: "CONT"},
@@ -316,6 +317,20 @@ func TestRefreshPlacesLevelsByPosition(t *testing.T) {
 	assert.Equal(t, int64(300), got.BidTotal, "level 4 is not part of the message")
 }
 
+// A trade of 23:59:59.9 that is sent after midnight belongs to the day before,
+// whatever the clock of this machine says.
+func TestATimeWithoutADateGetsTheDateOfTheSendingTime(t *testing.T) {
+	msg := packet(t, map[int]string{
+		fix.TagSendingTime:  "20260303-00:00:00.050",
+		fix.TagTransactTime: "23:59:59.900",
+	}, "1", priced("2", "25000", "100")...)
+
+	res, err := defined(t).Refresh(msg)
+
+	got := one[feed.Trade](t, res, err, "trades")
+	assert.Equal(t, time.Date(2026, 3, 2, 23, 59, 59, 900_000_000, time.UTC), got.Time)
+}
+
 func TestRefreshSaysWhyThereIsNoOutput(t *testing.T) {
 	book := leveled("0", "1", "24950", "100")
 	tests := []struct {
@@ -351,7 +366,7 @@ func TestRefreshRejectsBrokenPackets(t *testing.T) {
 		want    string
 	}{
 		{"no instrument", map[int]string{fix.TagSecurityID: ""}, "1", fill, "tag 48 is missing"},
-		{"a bad time", map[int]string{fix.TagTransactTime: "02:15:30"}, "1", fill, "tag 60: "},
+		{"a bad time", map[int]string{fix.TagTransactTime: "2:15"}, "1", fill, "tag 60: "},
 		{"a trade without totals", map[int]string{fix.TagTotalVolumeTraded: ""}, "1", fill, "tag 387 is missing"},
 		{"a price that is no number", nil, "1", priced("2", "25,000", "100"), "entry 1: tag 270 is \"25,000\""},
 		{"a negative size", nil, "1", priced("2", "25000", "-1"), "entry 1: tag 271 is \"-1\""},
