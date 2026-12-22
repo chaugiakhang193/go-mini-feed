@@ -19,7 +19,7 @@ measure what happens when they are done wrong.
 | RabbitMQ labs: unroutable messages, publisher confirms, durability across a restart, retry limits, per-key order in a worker pool | done |
 | `feed-gateway` | receives every group, keeps the raw feed on disk and publishes it to RabbitMQ; publisher confirms planned |
 | `feed-sim` (exchange simulator) | done |
-| `feed-processor` | consumes the raw queue with manual acknowledgements, handles it on one partition per instrument and publishes trades and quotes as JSON; Redis cache planned |
+| `feed-processor` | consumes the raw queue with manual acknowledgements, handles it on one partition per instrument and publishes trades and quotes as JSON; its records survive a restart in Redis |
 | `feed-consumer` | planned |
 
 ## Target architecture
@@ -69,7 +69,7 @@ RabbitMQ  (vhost /lab)
 │        ▼
 ┌─ PROCESSOR — process feed-processor
 │
-│ start-up: declare the input queue and output exchanges → connect Redis → register handlers
+│ start-up: open Redis → declare the input queue and output exchanges → register handlers
 │           → start 16 partitions, one worker goroutine each → start consuming
 │
 │  consumer goroutine  (exactly one, manual acknowledgements)
@@ -87,7 +87,7 @@ RabbitMQ  (vhost /lab)
 │        ▼
 │  parse FIX → route by message type (tag 35) → handler      (handlers return a result; they never publish)
 │        ├─ d  → cache the security definition: memory + asynchronous Redis write → nothing published
-│        ├─ X  order book → resolve the symbol from the cache → JSON quote
+│        ├─ X  order book → resolve the symbol: memory, else Redis → JSON quote
 │        │                  → exchange demo_bid_offer, routing key per board
 │        │     trade      → resolve the symbol, infer the aggressor side → JSON trade
 │        │                  → exchange demo_matched, routing key per board
@@ -236,8 +236,15 @@ counted as `dropped.no_definition`. `unsettled` messages got no answer and the b
 
 On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most 3 seconds, and whatever is
 left returns to the queue. A processor that is killed loses nothing from the queue either: every message without an
-acknowledgement goes back. It does lose the definitions, which live in memory. A lost connection ends the process with
-status 1.
+acknowledgement goes back. A lost connection ends the process with status 1.
+
+The definitions come once, before the market opens. A processor that starts later finds them in Redis: `redis.secdef_db`
+holds the definitions, `redis.stock_info_db` the last book and the totals of each instrument. The processor works from
+memory and asks Redis only for an instrument it does not know, at most every 5 s per instrument. It writes in the
+background, every 100 ms, and never waits for a write. Ctrl+C writes the rest before the process ends. After a `kill
+-9` the records can be up to 100 ms old. The first trade of an instrument may then report a `prev_cum_volume` that is
+too low, or a side taken from an older book. With Redis down the processor goes on from memory, logs
+`WARN op=record_write_failed` once, and writes the latest state of every instrument when Redis is back.
 
 At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
 exchange for every exchange named in the group file. A broker that is down at that moment stops the start-up with

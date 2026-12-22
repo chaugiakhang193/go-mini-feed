@@ -72,7 +72,7 @@ func TestHandlersWithTheRepositoryConfig(t *testing.T) {
 
 	stats, err := processor.Run(context.Background(), src, out, processor.Config{
 		Partitions: 16, PartitionBuffer: 10, DrainTimeout: 5 * time.Second,
-		NewHandlers: func(int) map[string]processor.Handler { return handlers(app) },
+		NewHandlers: func(int) map[string]processor.Handler { return handlers(app, nil) },
 	})
 
 	require.NoError(t, err)

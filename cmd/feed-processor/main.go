@@ -1,7 +1,8 @@
 // Command feed-processor turns the raw FIX messages the gateway publishes into
 // JSON. It declares the input queue and the output exchanges, handles every
 // message on the partition of its instrument, publishes the trades and the
-// quotes and then acknowledges the message.
+// quotes and then acknowledges the message. It keeps what it knows about the
+// instruments in Redis and continues from there after a restart.
 package main
 
 import (
@@ -22,6 +23,7 @@ import (
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
 	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
 	"github.com/chaugiakhang193/go-mini-feed/internal/processor"
+	"github.com/chaugiakhang193/go-mini-feed/internal/refstore"
 )
 
 // The names the broker shows for the two connections. The first is also the
@@ -67,6 +69,23 @@ func main() {
 
 // run processes the input queue until ctx ends or a connection fails.
 func run(ctx context.Context, app *config.App, env *config.Env) error {
+	// The records are written until the workers have returned, and this Close
+	// comes after them.
+	store := refstore.Open(refstore.Config{
+		Addr:         env.RedisAddr,
+		Password:     env.RedisPassword,
+		DefinitionDB: app.Redis.SecDefDB,
+		DayDB:        app.Redis.StockInfoDB,
+	})
+	defer func() {
+		if err := store.Close(); err != nil {
+			log.Printf("WARN op=store_close_failed err=%v", err)
+		}
+	}()
+	if err := store.Ping(ctx); err != nil {
+		log.Printf("WARN op=store_unavailable addr=%s effect=records stay in memory until it is back err=%v", env.RedisAddr, err)
+	}
+
 	out, err := rabbitmq.Dial(ctx, connection(app, env, outputConnectionName))
 	if err != nil {
 		return err
@@ -105,19 +124,19 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 		Partitions:      app.Processor.Partitions,
 		PartitionBuffer: app.Processor.PartitionBuffer,
 		DrainTimeout:    drainTimeout,
-		NewHandlers:     func(int) map[string]processor.Handler { return handlers(app) },
+		NewHandlers:     func(int) map[string]processor.Handler { return handlers(app, store) },
 	})
 	return err
 }
 
 // handlers returns the handlers of one partition. They share a Tracker of
-// their own.
-func handlers(app *config.App) map[string]processor.Handler {
+// their own. The Trackers of all partitions share store.
+func handlers(app *config.App, store instrument.Store) map[string]processor.Handler {
 	tracker := instrument.NewTracker(instrument.Topics{
 		Trades:    app.RabbitMQ.Exchanges.Matched,
 		Quotes:    app.RabbitMQ.Exchanges.BidOffer,
 		BoardKeys: app.Processor.BoardKeys,
-	}, nil)
+	}, store)
 	return map[string]processor.Handler{
 		fix.MsgSecurityDefinition: tracker.Define,
 		fix.MsgIncrementalRefresh: tracker.Refresh,
