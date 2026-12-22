@@ -1,0 +1,220 @@
+package refstore
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	miniserver "github.com/alicebob/miniredis/v2/server"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
+)
+
+var (
+	key    = instrument.Key{SecurityID: "XX000000AAA1", Board: "MAIN"}
+	sentAt = time.Date(2026, 3, 2, 1, 30, 0, 0, time.UTC)
+)
+
+func record(last int64) instrument.Record {
+	return instrument.Record{
+		Definition: instrument.Definition{Symbol: "AAA", SentAt: sentAt},
+		Day: instrument.Day{
+			Book: instrument.Book{
+				Bids: [instrument.Depth]instrument.Level{{Price: 24950, Size: 100}},
+				Asks: [instrument.Depth]instrument.Level{{Price: 25000, Size: 200}},
+			},
+			Traded: true, Last: last, CumVolume: 100, Open: 25000, High: 25100, Low: 24900,
+		},
+	}
+}
+
+func open(t *testing.T, addr string) *Store {
+	t.Helper()
+	s := Open(Config{Addr: addr, DefinitionDB: 1, DayDB: 2})
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func save(s *Store, r instrument.Record) {
+	s.SaveDefinition(key, r)
+	s.SaveDay(key, r)
+}
+
+// eventuallyLoads waits until the writer of another Store has written want.
+func eventuallyLoads(t *testing.T, s *Store, want instrument.Record) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, ok, err := s.Load(key)
+		assert.NoError(c, err)
+		assert.True(c, ok)
+		assert.Equal(c, want, got)
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestASecondStoreLoadsWhatTheFirstSaved(t *testing.T) {
+	server := miniredis.RunT(t)
+	first, second := open(t, server.Addr()), open(t, server.Addr())
+
+	save(first, record(25000))
+	eventuallyLoads(t, second, record(25000))
+	first.SaveDay(key, record(25100))
+	eventuallyLoads(t, second, record(25100))
+
+	assert.True(t, server.DB(1).Exists("MAIN:XX000000AAA1"))
+	assert.True(t, server.DB(2).Exists("MAIN:XX000000AAA1"))
+	assert.Equal(t, expiry, server.DB(1).TTL("MAIN:XX000000AAA1"))
+	assert.Equal(t, expiry, server.DB(2).TTL("MAIN:XX000000AAA1"))
+}
+
+func TestCloseWritesWhatIsPending(t *testing.T) {
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	save(first, record(25000))
+
+	require.NoError(t, first.Close())
+	require.NoError(t, first.Close(), "a second Close")
+
+	got, ok, err := open(t, server.Addr()).Load(key)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, record(25000), got)
+}
+
+func TestLoadOfAnUnknownKey(t *testing.T) {
+	_, ok, err := open(t, miniredis.RunT(t).Addr()).Load(key)
+
+	assert.NoError(t, err)
+	assert.False(t, ok)
+}
+
+// A crash between the two databases leaves the day of yesterday next to the
+// definition of today.
+func TestLoadLeavesOutTheDayOfAnotherDefinition(t *testing.T) {
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	save(first, record(25000))
+	require.NoError(t, first.Close())
+
+	second := open(t, server.Addr())
+	today := instrument.Record{Definition: instrument.Definition{Symbol: "AAA", SentAt: sentAt.Add(24 * time.Hour)}}
+	second.SaveDefinition(key, today)
+	require.NoError(t, second.Close())
+
+	got, ok, err := open(t, server.Addr()).Load(key)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, today, got)
+}
+
+func TestLoadReportsARecordThatIsNoJSON(t *testing.T) {
+	server := miniredis.RunT(t)
+	require.NoError(t, server.DB(1).Set("MAIN:XX000000AAA1", "{"))
+
+	_, ok, err := open(t, server.Addr()).Load(key)
+
+	assert.False(t, ok)
+	assert.ErrorContains(t, err, "decode MAIN:XX000000AAA1 from db 1")
+}
+
+// The records of an outage are written when Redis is back, in their latest
+// state.
+func TestRecordsSurviveAnOutageOfRedis(t *testing.T) {
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	require.NoError(t, first.Ping(context.Background()))
+	server.Close()
+
+	save(first, record(25000))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Error(c, first.write(context.Background()))
+	}, 5*time.Second, 10*time.Millisecond)
+	first.SaveDay(key, record(25100))
+	assert.Error(t, first.write(context.Background()))
+	_, _, err := first.Load(key)
+	assert.Error(t, err)
+	assert.Error(t, first.Ping(context.Background()))
+
+	require.NoError(t, server.Restart())
+	eventuallyLoads(t, open(t, server.Addr()), record(25100))
+}
+
+// A state that comes while the write of the one before it fails must not be
+// replaced by it.
+func TestAFailedWriteDoesNotUndoANewerSave(t *testing.T) {
+	redis := miniredis.RunT(t)
+	s := open(t, redis.Addr())
+	var once sync.Once
+	redis.Server().SetPreHook(func(c *miniserver.Peer, command string, _ ...string) bool {
+		refused := false
+		if command == "SET" {
+			once.Do(func() {
+				save(s, record(25100))
+				c.WriteError("LOADING")
+				refused = true
+			})
+		}
+		return refused
+	})
+
+	save(s, record(25000))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, ok, err := s.Load(key)
+		assert.NoError(c, err)
+		assert.True(c, ok)
+		assert.NotZero(c, got.Day.Last)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	got, _, err := s.Load(key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(25100), got.Day.Last)
+}
+
+// A Load must not hold a partition when the server takes the connection and
+// never answers.
+func TestLoadGivesUpOnASilentServer(t *testing.T) {
+	silent := miniredis.RunT(t)
+	s := open(t, silent.Addr())
+	release := make(chan struct{})
+	defer close(release)
+	silent.Server().SetPreHook(func(*miniserver.Peer, string, ...string) bool {
+		<-release
+		return false
+	})
+
+	start := time.Now()
+	_, _, err := s.Load(key)
+
+	assert.Error(t, err)
+	assert.Less(t, time.Since(start), 4*callTimeout)
+}
+
+func TestConcurrentSaves(t *testing.T) {
+	server := miniredis.RunT(t)
+	s := open(t, server.Addr())
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			k := instrument.Key{SecurityID: fmt.Sprint(i), Board: "MAIN"}
+			for n := range int64(500) {
+				r := record(n)
+				s.SaveDefinition(k, r)
+				s.SaveDay(k, r)
+			}
+		})
+	}
+	wg.Wait()
+	require.NoError(t, s.Close())
+
+	after := open(t, server.Addr())
+	for i := range 8 {
+		got, ok, err := after.Load(instrument.Key{SecurityID: fmt.Sprint(i), Board: "MAIN"})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, int64(499), got.Day.Last)
+	}
+}

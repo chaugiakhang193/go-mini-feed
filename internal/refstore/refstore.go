@@ -1,0 +1,264 @@
+// Package refstore keeps the instrument records of the processor in Redis. A
+// processor that starts in the middle of the day finds the definitions there
+// that the exchange sent before the open.
+package refstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"maps"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
+)
+
+const (
+	// writeInterval is the time between two writes. A process that is killed
+	// loses the changes since the last one.
+	writeInterval = 100 * time.Millisecond
+
+	// callTimeout bounds one round trip to Redis. A partition waits that long
+	// at most for a lookup.
+	callTimeout = 500 * time.Millisecond
+
+	// expiry is longer than a trading day and shorter than the time from one
+	// day to the next. Totals of yesterday are gone when the market opens.
+	expiry = 12 * time.Hour
+)
+
+// Config names the Redis server and its two databases.
+type Config struct {
+	Addr         string
+	Password     string
+	DefinitionDB int
+	DayDB        int
+}
+
+// Store is an instrument.Store in Redis. The definitions and the days are in
+// two databases under the same keys, as JSON. The Save methods only note the
+// record. One goroutine writes the noted records, all of them in one round
+// trip per database. While Redis is down it keeps the latest state of every
+// instrument and tries again.
+//
+// It is safe for concurrent use.
+type Store struct {
+	definitions *redis.Client
+	days        *redis.Client
+
+	mu      sync.Mutex
+	pending batch
+
+	stop      context.CancelFunc
+	done      chan struct{} // closed when the writer has returned
+	closeOnce sync.Once
+	closeErr  error
+}
+
+var _ instrument.Store = (*Store)(nil)
+
+// batch is what has to be written, by key. A later state replaces an earlier
+// one, and the size is limited by the number of instruments.
+type batch struct {
+	definitions map[string]instrument.Definition
+	days        map[string]savedDay
+}
+
+// savedDay is a Day in Redis. The two databases are not written in one
+// transaction. DefinedAt says which definition the day belongs to.
+type savedDay struct {
+	DefinedAt time.Time `json:"defined_at"`
+	instrument.Day
+}
+
+func newBatch() batch {
+	return batch{definitions: make(map[string]instrument.Definition), days: make(map[string]savedDay)}
+}
+
+// Open returns a Store and starts its writer. It does not wait for Redis. The
+// caller has to Close the Store.
+func Open(cfg Config) *Store {
+	ctx, stop := context.WithCancel(context.Background())
+	s := &Store{
+		definitions: newClient(cfg, cfg.DefinitionDB),
+		days:        newClient(cfg, cfg.DayDB),
+		pending:     newBatch(),
+		stop:        stop,
+		done:        make(chan struct{}),
+	}
+	go func() {
+		defer close(s.done)
+		s.writeLoop(ctx)
+	}()
+	return s
+}
+
+// newClient turns off the retries of the library. A lookup must not hold a
+// partition for long, and the writer has its own retry.
+func newClient(cfg Config, db int) *redis.Client {
+	return redis.NewClient(&redis.Options{
+		Addr:                  cfg.Addr,
+		Password:              cfg.Password,
+		DB:                    db,
+		Protocol:              2,
+		MaxRetries:            -1,
+		DialerRetries:         1,
+		DialTimeout:           callTimeout,
+		ReadTimeout:           callTimeout,
+		WriteTimeout:          callTimeout,
+		ContextTimeoutEnabled: true,
+	})
+}
+
+// Ping reports whether Redis answers.
+func (s *Store) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return s.definitions.Ping(ctx).Err()
+}
+
+// Load reads the record of key. A day that belongs to another definition is
+// left out.
+func (s *Store) Load(key instrument.Key) (instrument.Record, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+
+	var r instrument.Record
+	ok, err := get(ctx, s.definitions, redisKey(key), &r.Definition)
+	if err != nil || !ok {
+		return instrument.Record{}, false, err
+	}
+	var day savedDay
+	ok, err = get(ctx, s.days, redisKey(key), &day)
+	if err != nil {
+		return instrument.Record{}, false, err
+	}
+	if ok && day.DefinedAt.Equal(r.Definition.SentAt) {
+		r.Day = day.Day
+	}
+	return r, true, nil
+}
+
+func get(ctx context.Context, db *redis.Client, key string, out any) (bool, error) {
+	value, err := db.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s from db %d: %w", key, db.Options().DB, err)
+	}
+	if err := json.Unmarshal(value, out); err != nil {
+		return false, fmt.Errorf("decode %s from db %d: %w", key, db.Options().DB, err)
+	}
+	return true, nil
+}
+
+func redisKey(k instrument.Key) string { return k.Board + ":" + k.SecurityID }
+
+// SaveDefinition notes the definition of r for the next write.
+func (s *Store) SaveDefinition(key instrument.Key, r instrument.Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending.definitions[redisKey(key)] = r.Definition
+}
+
+// SaveDay notes the day of r for the next write.
+func (s *Store) SaveDay(key instrument.Key, r instrument.Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending.days[redisKey(key)] = savedDay{DefinedAt: r.Definition.SentAt, Day: r.Day}
+}
+
+// Close writes what is pending and closes the connections. Only one attempt
+// is made. The Save methods must not be called any more. It is safe to call
+// more than once.
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() {
+		s.stop()
+		<-s.done
+		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+		defer cancel()
+		s.closeErr = errors.Join(s.write(ctx), s.definitions.Close(), s.days.Close())
+	})
+	return s.closeErr
+}
+
+// writeLoop writes the pending records every writeInterval until ctx ends. It
+// logs the first failure of an outage and the write that ends it.
+func (s *Store) writeLoop(ctx context.Context) {
+	ticker := time.NewTicker(writeInterval)
+	defer ticker.Stop()
+	failures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		// A write that has begun is finished, also when ctx ends.
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
+		err := s.write(writeCtx)
+		cancel()
+		if err != nil {
+			failures++
+			if failures == 1 {
+				log.Printf("WARN op=record_write_failed action=keep_and_retry err=%v", err)
+			}
+			continue
+		}
+		if failures > 0 {
+			log.Printf("op=record_write_recovered failures=%d", failures)
+			failures = 0
+		}
+	}
+}
+
+// write sends the pending records. The records of a failed write become
+// pending again, except where a newer state has come meanwhile.
+func (s *Store) write(ctx context.Context) error {
+	s.mu.Lock()
+	b := s.pending
+	s.pending = newBatch()
+	s.mu.Unlock()
+
+	// A day is only loaded together with its definition, which goes first.
+	err := set(ctx, s.definitions, b.definitions)
+	if err == nil {
+		clear(b.definitions)
+		err = set(ctx, s.days, b.days)
+	}
+	if err == nil {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.Copy(b.definitions, s.pending.definitions)
+	maps.Copy(b.days, s.pending.days)
+	s.pending = b
+	return err
+}
+
+// set writes the values as JSON in one round trip.
+func set[V any](ctx context.Context, db *redis.Client, values map[string]V) error {
+	if len(values) == 0 {
+		return nil
+	}
+	pipe := db.Pipeline()
+	for key, v := range values {
+		body, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", key, err)
+		}
+		pipe.Set(ctx, key, body, expiry)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("write %d records to db %d: %w", len(values), db.Options().DB, err)
+	}
+	return nil
+}
