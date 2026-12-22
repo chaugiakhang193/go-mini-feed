@@ -245,7 +245,15 @@ come from different multicast groups, and nothing orders one group behind anothe
 
 On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most 3 seconds, and whatever is
 left returns to the queue. A processor that is killed loses nothing from the queue either: every message without an
-acknowledgement goes back. A lost connection ends the process with status 1.
+acknowledgement goes back.
+
+A broker that restarts does not end the processor. Both connections come back with the backoff of the gateway, and the
+processor declares the queue and subscribes again. The log shows `WARN op=source_lost` and `op=consumer_reconnected`.
+A client library that restores the connection alone would leave a process that looks alive and receives nothing. The
+broker delivers everything that had no answer again. The processor finishes with the old deliveries before it takes the
+new ones. Two copies of a message are never handled at the same time. An output that was published just before the break can arrive
+twice. A connection the broker refuses, for a wrong password or a queue with other settings, still ends the process
+with status 1.
 
 The definitions come once, before the market opens. A processor that starts later finds them in Redis: `redis.secdef_db`
 holds the definitions, `redis.stock_info_db` the last book and the totals of each instrument. The processor works from

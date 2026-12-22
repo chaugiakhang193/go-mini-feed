@@ -155,6 +155,13 @@ func (o *output) Publish(ctx context.Context, e broker.Envelope) error {
 	return o.log.add("publish", string(e.Body))
 }
 
+// runOnce handles the messages of one source.
+func runOnce(ctx context.Context, src Source, out broker.Broker, cfg Config) (Stats, error) {
+	p := New(cfg)
+	srcErr, outErr := p.run(ctx, src, out)
+	return p.Stats(), errors.Join(srcErr, outErr)
+}
+
 // runUntilSent runs the processor and ends its context once every message has
 // been delivered.
 func runUntilSent(t *testing.T, q *queue, cfg Config) (Stats, error) {
@@ -166,7 +173,7 @@ func runUntilSent(t *testing.T, q *queue, cfg Config) (Stats, error) {
 		<-q.sent
 		cancel()
 	}()
-	return Run(ctx, q, &output{log: &answers{}}, cfg)
+	return runOnce(ctx, q, &output{log: &answers{}}, cfg)
 }
 
 func checkSum(t *testing.T, s Stats) {
@@ -237,7 +244,7 @@ func TestRunRequeuesWhenAPartitionIsFull(t *testing.T) {
 		return nil
 	})
 
-	stats, err := Run(context.Background(), src, &output{log: &answers{}}, cfg)
+	stats, err := runOnce(context.Background(), src, &output{log: &answers{}}, cfg)
 
 	require.NoError(t, err)
 	checkSum(t, stats)
@@ -271,7 +278,7 @@ func TestRunLeavesTheRestAfterTheDrainTimeout(t *testing.T) {
 func TestRunReturnsTheErrorOfTheSource(t *testing.T) {
 	lost := errors.New("connection lost")
 
-	stats, err := Run(context.Background(), &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, err: lost}, &output{log: &answers{}}, config())
+	stats, err := runOnce(context.Background(), &queue{messages: []broker.Message{tick(t, "XX01", 1, &answers{})}, err: lost}, &output{log: &answers{}}, config())
 
 	assert.ErrorIs(t, err, lost)
 	checkSum(t, stats)
@@ -302,7 +309,7 @@ func TestRunAcksWhatTheBrokerHasConfirmed(t *testing.T) {
 		return nil
 	})
 
-	stats, err := Run(ctx, src, &output{log: a}, cfg)
+	stats, err := runOnce(ctx, src, &output{log: a}, cfg)
 
 	require.NoError(t, err)
 	checkSum(t, stats)
@@ -338,7 +345,7 @@ func TestRunConfirmsInBatches(t *testing.T) {
 		return nil
 	})
 
-	stats, err := Run(context.Background(), src, &output{log: a, syncDelay: 20 * time.Millisecond}, cfg)
+	stats, err := runOnce(context.Background(), src, &output{log: a, syncDelay: 20 * time.Millisecond}, cfg)
 
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1201), stats.Acked)
@@ -366,7 +373,7 @@ func TestRunPublishesFromOneGoroutine(t *testing.T) {
 		return nil
 	})
 
-	stats, err := Run(context.Background(), src, out, cfg)
+	stats, err := runOnce(context.Background(), src, out, cfg)
 
 	require.NoError(t, err)
 	assert.Equal(t, uint64(n), stats.Published)
@@ -383,7 +390,7 @@ func TestRunStopsWhenAnOutputIsRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	stats, err := Run(ctx, &queue{messages: []broker.Message{tick(t, "XX01", 1, a), tick(t, "XX01", 2, a)}}, &output{err: refused}, cfg)
+	stats, err := runOnce(ctx, &queue{messages: []broker.Message{tick(t, "XX01", 1, a), tick(t, "XX01", 2, a)}}, &output{err: refused}, cfg)
 
 	assert.ErrorIs(t, err, refused)
 	assert.ErrorContains(t, err, "publish to trades")
@@ -403,7 +410,7 @@ func TestRunStopsWhenTheOutputIsNotConfirmed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	stats, err := Run(ctx, &queue{messages: []broker.Message{tick(t, "XX01", 1, a)}}, &output{log: a, syncErr: lost}, cfg)
+	stats, err := runOnce(ctx, &queue{messages: []broker.Message{tick(t, "XX01", 1, a)}}, &output{log: a, syncErr: lost}, cfg)
 
 	assert.ErrorIs(t, err, lost)
 	require.NoError(t, ctx.Err(), "Run waited for its context")
@@ -433,7 +440,7 @@ func TestRunPublishesWhatWasHandledWhenTheSourceFails(t *testing.T) {
 		return errors.New("connection lost")
 	})
 
-	stats, err := Run(context.Background(), src, &output{log: a}, cfg)
+	stats, err := runOnce(context.Background(), src, &output{log: a}, cfg)
 
 	assert.ErrorContains(t, err, "connection lost")
 	assert.Equal(t, []string{"publish 1", "sync ", "ack XX01#1"}, a.list)
@@ -454,7 +461,7 @@ func TestRunReportsARefusalDuringTheDrain(t *testing.T) {
 		cancel()
 	}()
 
-	_, err := Run(ctx, src, &output{err: refused}, cfg)
+	_, err := runOnce(ctx, src, &output{err: refused}, cfg)
 
 	assert.ErrorIs(t, err, refused)
 }

@@ -293,20 +293,31 @@ func (c *Client) dropSession() {
 // log line of the success counts the failed attempts. They are not logged one
 // by one.
 func (c *Client) reconnect(ctx context.Context) error {
+	sess, err := retry(ctx, c.wait, "op=broker_reconnected", c.vhost, c.open)
+	if err != nil {
+		return err
+	}
+	c.use(sess)
+	return nil
+}
+
+// retry is the loop of reconnect for anything that open can connect. success
+// starts the log line of the attempt that worked.
+func retry[T any](ctx context.Context, wait func(context.Context, time.Duration) error, success, vhost string, open func(context.Context) (T, error)) (T, error) {
+	var none T
 	started := time.Now()
 	backoff := minBackoff
 	for attempts := 1; ; attempts++ {
-		if err := c.wait(ctx, backoff); err != nil {
-			return err
+		if err := wait(ctx, backoff); err != nil {
+			return none, err
 		}
-		sess, err := c.open(ctx)
+		opened, err := open(ctx)
 		if err == nil {
-			c.use(sess)
-			log.Printf("op=broker_reconnected attempts=%d outage_ms=%d vhost=%s", attempts, time.Since(started).Milliseconds(), c.vhost)
-			return nil
+			log.Printf("%s attempts=%d outage_ms=%d vhost=%s", success, attempts, time.Since(started).Milliseconds(), vhost)
+			return opened, nil
 		}
 		if refused(err) {
-			return fmt.Errorf("reconnect vhost %s: %w", c.vhost, err)
+			return none, fmt.Errorf("reconnect vhost %s: %w", vhost, err)
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}

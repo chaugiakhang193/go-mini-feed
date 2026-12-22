@@ -156,5 +156,17 @@ func TestIntegrationConsumerReportsALostConnection(t *testing.T) {
 	require.Error(t, err)
 	assert.NoError(t, ctx.Err(), "Run waited for its context instead of reporting the loss")
 	assert.NotErrorIs(t, err, errCancelled)
+	assert.Error(t, c.Health())
 	assert.NoError(t, c.Close())
+
+	// The message had no answer. The next consumer gets it again.
+	again, err := RedialConsumer(ctx, cfg, q)
+	require.NoError(t, err)
+	assert.NoError(t, again.Health())
+	require.NoError(t, again.Run(ctx, func(m broker.Message) {
+		assert.True(t, m.Redelivered)
+		assert.NoError(t, m.Ack())
+		cancel()
+	}))
+	assert.NoError(t, again.Close())
 }

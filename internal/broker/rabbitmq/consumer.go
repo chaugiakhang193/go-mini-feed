@@ -51,7 +51,8 @@ type Consumer struct {
 	conn  io.Closer
 	ch    inbox
 	// down gets the reason when the broker or the network closes the channel.
-	down chan *amqp.Error
+	down     chan *amqp.Error
+	isClosed func() bool
 }
 
 // DialConsumer connects once, declares q and its exchange, binds them and sets
@@ -60,6 +61,19 @@ type Consumer struct {
 // error of ctx when ctx ends first.
 func DialConsumer(ctx context.Context, cfg Config, q Queue) (*Consumer, error) {
 	return dialConsumerWith(ctx, cfg, q, nil)
+}
+
+// RedialConsumer connects again after a Consumer was lost. It waits between the
+// attempts the way Publish does, until one works, ctx ends or the broker
+// refuses the connection or the declarations.
+//
+// A Consumer never subscribes again on its own. The connection of a library
+// can come back without the subscription, and the process would look alive and
+// receive nothing.
+func RedialConsumer(ctx context.Context, cfg Config, q Queue) (*Consumer, error) {
+	return retry(ctx, sleep, "op=consumer_reconnected", cfg.VHost, func(ctx context.Context) (*Consumer, error) {
+		return DialConsumer(ctx, cfg, q)
+	})
 }
 
 // dialConsumerWith is DialConsumer with the function that opens the TCP
@@ -82,7 +96,7 @@ func dialConsumerWith(ctx context.Context, cfg Config, q Queue, netDial func(net
 		}
 		return nil, fmt.Errorf("queue %s: %w", q.Name, err)
 	}
-	c.conn, c.ch = conn, ch
+	c.conn, c.ch, c.isClosed = conn, ch, conn.IsClosed
 	c.down = ch.NotifyClose(make(chan *amqp.Error, 1))
 	return c, nil
 }
@@ -159,6 +173,15 @@ func (c *Consumer) reason() error {
 	default:
 		return errCancelled
 	}
+}
+
+// Health returns nil while the consumer has its connection. It may be called
+// from any goroutine.
+func (c *Consumer) Health() error {
+	if c.isClosed != nil && c.isClosed() {
+		return errors.New("no connection to the broker")
+	}
+	return nil
 }
 
 // Close closes the connection. The broker puts every message without an

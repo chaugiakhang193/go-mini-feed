@@ -29,7 +29,7 @@ type handled struct {
 // broker has confirmed all of its outputs. A wait per message would hold every
 // worker for a round trip. It returns when p.outgoing is closed. After the end
 // of ctx it still empties the channel, and those messages get no answer.
-func (p *processor) publishLoop(ctx context.Context) {
+func (p *run) publishLoop(ctx context.Context) {
 	idle := time.NewTicker(idleSync)
 	defer idle.Stop()
 	batch := make([]handled, 0, maxBatch)
@@ -53,7 +53,7 @@ func (p *processor) publishLoop(ctx context.Context) {
 }
 
 // fillBatch adds the messages that are already waiting to batch.
-func (p *processor) fillBatch(batch []handled) []handled {
+func (p *run) fillBatch(batch []handled) []handled {
 	for len(batch) < maxBatch {
 		select {
 		case h, ok := <-p.outgoing:
@@ -68,7 +68,7 @@ func (p *processor) fillBatch(batch []handled) []handled {
 	return batch
 }
 
-func (p *processor) publishBatch(ctx context.Context, batch []handled) {
+func (p *run) publishBatch(ctx context.Context, batch []handled) {
 	published, err := p.send(ctx, batch)
 	if err != nil {
 		p.unsettled.Add(uint64(len(batch)))
@@ -86,7 +86,7 @@ func (p *processor) publishBatch(ctx context.Context, batch []handled) {
 
 // send publishes the outputs of batch in order, waits for the broker to
 // confirm them and returns how many there were.
-func (p *processor) send(ctx context.Context, batch []handled) (uint64, error) {
+func (p *run) send(ctx context.Context, batch []handled) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}

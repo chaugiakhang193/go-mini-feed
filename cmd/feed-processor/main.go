@@ -103,17 +103,11 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 			return err
 		}
 	}
-	in, err := rabbitmq.DialConsumer(ctx, connection(app, env, inputConnectionName), inputQueue(app))
+	input := connection(app, env, inputConnectionName)
+	in, err := rabbitmq.DialConsumer(ctx, input, inputQueue(app))
 	if err != nil {
 		return err
 	}
-	// The answers of the workers go through this connection. It closes after
-	// processor.Run has returned and the last answer is sent.
-	defer func() {
-		if err := in.Close(); err != nil {
-			log.Printf("WARN op=consumer_close_failed err=%v", err)
-		}
-	}()
 	log.Printf("op=consumer_connected host=%s port=%d vhost=%s queue=%s prefetch=%d partitions=%d",
 		env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, app.RabbitMQ.InputQueue,
 		app.RabbitMQ.Prefetch, app.Processor.Partitions)
@@ -122,13 +116,15 @@ func run(ctx context.Context, app *config.App, env *config.Env) error {
 			app.RabbitMQ.Prefetch, app.Processor.PartitionBuffer)
 	}
 
-	_, err = processor.Run(ctx, in, out, processor.Config{
+	p := processor.New(processor.Config{
 		Partitions:      app.Processor.Partitions,
 		PartitionBuffer: app.Processor.PartitionBuffer,
 		DrainTimeout:    drainTimeout,
 		NewHandlers:     func(int) map[string]processor.Handler { return handlers(app, store) },
 	})
-	return err
+	return p.Serve(ctx, in, func(ctx context.Context) (processor.Connection, error) {
+		return rabbitmq.RedialConsumer(ctx, input, inputQueue(app))
+	}, out)
 }
 
 // handlers returns the handlers of one partition. They share a Tracker of

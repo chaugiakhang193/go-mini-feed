@@ -27,6 +27,8 @@ func (m messages) Run(_ context.Context, deliver func(broker.Message)) error {
 	return nil
 }
 
+func (m messages) Close() error { return nil }
+
 type acks struct {
 	mu sync.Mutex
 	n  int
@@ -71,14 +73,15 @@ func TestHandlersWithTheRepositoryConfig(t *testing.T) {
 		sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000}))
 	out := &published{}
 
-	stats, err := processor.Run(context.Background(), src, out, processor.Config{
+	p := processor.New(processor.Config{
 		Partitions: 16, PartitionBuffer: 10, DrainTimeout: 5 * time.Second,
 		NewHandlers: func(int) map[string]processor.Handler { return handlers(app, nil) },
 	})
 
-	require.NoError(t, err)
+	require.NoError(t, p.Serve(context.Background(), src, nil, out))
+
 	assert.Equal(t, 3, answers.n)
-	assert.Equal(t, uint64(2), stats.Published)
+	assert.Equal(t, uint64(2), p.Stats().Published)
 	require.Len(t, out.envelopes, 2)
 	assert.Equal(t, "demo_bid_offer", out.envelopes[0].Exchange)
 	assert.Equal(t, "demo_matched", out.envelopes[1].Exchange)

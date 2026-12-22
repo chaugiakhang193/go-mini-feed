@@ -57,7 +57,7 @@ type Config struct {
 	PartitionBuffer int
 	DrainTimeout    time.Duration
 	// NewHandlers returns the handlers of one partition by MsgType (tag 35).
-	// Run calls it once per partition. The handlers of a partition run on one
+	// New calls it once per partition. The handlers of a partition run on one
 	// goroutine and may share state without a lock. A message whose type has
 	// no handler is acknowledged and counted as skipped.
 	NewHandlers func(partition int) map[string]Handler
@@ -88,10 +88,34 @@ type Stats struct {
 	Types map[string]uint64
 }
 
-// Run handles the messages of src and publishes the outputs to out until ctx
-// ends, src fails or out refuses an output. It returns what it did.
+// Connection is a Source with a connection of its own.
+type Connection interface {
+	Source
+	// Close gives the messages without an answer back to the broker.
+	Close() error
+}
+
+// Processor handles messages on a fixed set of partitions. The handlers live
+// as long as the Processor. What they remember outlasts a lost connection.
+type Processor struct {
+	cfg      Config
+	handlers []map[string]Handler
+	counters
+}
+
+// New returns a Processor and creates the handlers of every partition.
+func New(cfg Config) *Processor {
+	p := &Processor{cfg: cfg}
+	for i := range cfg.Partitions {
+		p.handlers = append(p.handlers, cfg.NewHandlers(i))
+	}
+	return p
+}
+
+// Serve handles the messages of in until ctx ends, and publishes the outputs
+// to out. It closes in.
 //
-// The calling goroutine receives the messages. For each one it reads tag 48
+// The goroutine of in receives the messages. For each one it reads tag 48
 // from the raw bytes, picks the partition and never waits for it. The worker
 // of the partition decodes and handles the message. One goroutine publishes
 // the outputs of all workers and acknowledges a message after out has
@@ -102,66 +126,114 @@ type Stats struct {
 // While out waits for its broker, unanswered messages pile up to the
 // prefetch, and the source gets no more.
 //
-// An output that out refuses ends Run with the error. The message keeps its
-// place in the queue. A requeue would only bring it back to be refused again.
+// When a source fails, Serve gets the next one from redial and goes on. The
+// broker delivers every message without an answer to the new source. Serve
+// first finishes with the old ones. Messages that wait for a worker are
+// skipped, and the outputs of those already handled go out, since their
+// handlers have counted them. Two copies of a message are never in the
+// partitions at the same time.
 //
-// When ctx ends, the workers still handle what is queued for at most
-// cfg.DrainTimeout. When src fails, no answer can reach the broker any more
-// and the queued messages are left alone. The outputs of the messages that
-// were handled before still go out. The handlers have already counted them.
-func Run(ctx context.Context, src Source, out broker.Broker, cfg Config) (Stats, error) {
+// Serve returns an error when out or redial fails. An output that out refuses
+// keeps its message in the queue. A requeue would only bring it back to be
+// refused again.
+//
+// When ctx ends, what is queued is still handled for at most
+// cfg.DrainTimeout.
+func (p *Processor) Serve(ctx context.Context, in Connection, redial func(context.Context) (Connection, error), out broker.Broker) error {
+	reports := make(chan struct{})
+	reportCtx, stopReports := context.WithCancel(ctx)
+	go func() {
+		defer close(reports)
+		p.report(reportCtx)
+	}()
+	defer func() {
+		stopReports()
+		<-reports
+		log.Printf("op=processor_stopped %s", p.Stats())
+	}()
+
+	for {
+		srcErr, outErr := p.run(ctx, in, out)
+		if err := in.Close(); err != nil {
+			log.Printf("WARN op=source_close_failed err=%v", err)
+		}
+		if outErr != nil || srcErr == nil || ctx.Err() != nil {
+			return errors.Join(srcErr, outErr)
+		}
+		log.Printf("WARN op=source_lost action=reconnect err=%v", srcErr)
+		var err error
+		if in, err = redial(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("source: %w", err)
+		}
+	}
+}
+
+// run handles the messages of src until ctx ends, src fails or out refuses an
+// output. It returns the errors of both sides when every message has an
+// outcome.
+func (p *Processor) run(ctx context.Context, src Source, out broker.Broker) (srcErr, outErr error) {
 	// The workers and the output outlive ctx during the drain.
 	outCtx, stopOutput := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopOutput()
 	workCtx, stopWork := context.WithCancel(outCtx)
 	defer stopWork()
-
 	srcCtx, stopSource := context.WithCancel(ctx)
 	defer stopSource()
 
-	p := &processor{out: out, outgoing: make(chan handled, maxBatch), stop: func() {
+	r := &run{Processor: p, out: out, outgoing: make(chan handled, maxBatch), stop: func() {
 		stopSource()
 		stopOutput()
 	}}
 	published := make(chan struct{})
 	go func() {
 		defer close(published)
-		p.publishLoop(outCtx)
+		r.publishLoop(outCtx)
 	}()
-	p.pool = partition.New(cfg.Partitions, cfg.PartitionBuffer, func(i int) func(broker.Message) {
-		handlers := cfg.NewHandlers(i)
-		return func(m broker.Message) { p.handle(workCtx, handlers, m) }
+	r.pool = partition.New(p.cfg.Partitions, p.cfg.PartitionBuffer, func(i int) func(broker.Message) {
+		return func(m broker.Message) { r.handle(workCtx, p.handlers[i], m) }
 	})
-	reports := make(chan struct{})
-	reportCtx, stopReports := context.WithCancel(srcCtx)
-	go func() {
-		defer close(reports)
-		p.report(reportCtx)
-	}()
+	stopDrain := afterEnd(ctx, p.cfg.DrainTimeout, stopOutput)
+	defer stopDrain()
 
-	err := src.Run(srcCtx, p.dispatch)
-	stopping := time.Now()
-	stopReports()
-	<-reports
-	if err != nil {
+	srcErr = src.Run(srcCtx, r.dispatch)
+	if srcErr != nil {
+		// No answer can reach the broker any more. While ctx lives the output
+		// has all the time it needs. The next source needs the same broker.
 		stopWork()
 	}
-	drain := time.AfterFunc(cfg.DrainTimeout, stopOutput)
 	// The workers write to outgoing until Close returns.
-	p.pool.Close()
-	close(p.outgoing)
+	r.pool.Close()
+	close(r.outgoing)
 	<-published
-	drain.Stop()
-
-	stats := p.stats()
-	log.Printf("op=processor_stopped %s stop_ms=%d", stats, time.Since(stopping).Milliseconds())
-	// The output has returned. Nothing writes failure any more.
-	return stats, errors.Join(err, p.failure)
+	return srcErr, r.failure
 }
 
-// processor is the state of one Run. dispatch runs on the goroutine of the
-// source, handle on the workers, and publishLoop and report on their own.
-type processor struct {
+// afterEnd calls f once d has passed since the end of ctx, unless stop is
+// called before.
+func afterEnd(ctx context.Context, d time.Duration, f func()) (stop func()) {
+	stopped := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-stopped:
+			return
+		}
+		select {
+		case <-time.After(d):
+			f()
+		case <-stopped:
+		}
+	}()
+	return func() { close(stopped) }
+}
+
+// run is the state of a Processor on one source. dispatch runs on the
+// goroutine of the source, handle on the workers and publishLoop on its own.
+type run struct {
+	*Processor
 	pool *partition.Pool[broker.Message]
 	// outgoing takes the handled messages from the workers to publishLoop.
 	outgoing chan handled
@@ -170,7 +242,10 @@ type processor struct {
 	// failure.
 	stop    func()
 	failure error
+}
 
+// counters add up over all sources.
+type counters struct {
 	received  atomic.Uint64
 	acked     atomic.Uint64
 	requeued  atomic.Uint64
@@ -209,7 +284,7 @@ func (t *tally) snapshot() map[string]uint64 {
 
 // dispatch queues m on the partition of its instrument. A message without
 // tag 48, such as a heartbeat, goes to the partition of the empty key.
-func (p *processor) dispatch(m broker.Message) {
+func (p *run) dispatch(m broker.Message) {
 	p.received.Add(1)
 	key, _ := fix.Scan(m.Body, fix.TagSecurityID)
 	if p.pool.Offer(key, m) {
@@ -224,7 +299,7 @@ func (p *processor) dispatch(m broker.Message) {
 // handle decodes m and runs the handler of its type. A message with outputs
 // goes on to publishLoop, any other is answered here. Once ctx has ended, m is
 // left without an answer.
-func (p *processor) handle(ctx context.Context, handlers map[string]Handler, m broker.Message) {
+func (p *run) handle(ctx context.Context, handlers map[string]Handler, m broker.Message) {
 	if ctx.Err() != nil {
 		p.unsettled.Add(1)
 		return
@@ -258,23 +333,23 @@ func (p *processor) handle(ctx context.Context, handlers map[string]Handler, m b
 	p.outgoing <- handled{message: m, outputs: result.Outputs}
 }
 
-// fail stops the processor and makes Run return err. Nothing is published
+// fail stops the run and makes it return err. Nothing is published
 // after the first failure.
-func (p *processor) fail(err error) {
+func (p *run) fail(err error) {
 	p.failure = err
 	p.stop()
 }
 
 // reject tells the broker to drop m. The bytes will not get better, and a
 // requeue would deliver them again without end.
-func (p *processor) reject(m broker.Message, err error) {
+func (p *run) reject(m broker.Message, err error) {
 	p.warnRejected.Do(func() { log.Printf("WARN op=message_rejected err=%v", err) })
 	p.settle(m.Reject, &p.rejected)
 }
 
 // settle sends one answer to the broker and counts it. An answer that cannot
 // be sent leaves the message with the broker.
-func (p *processor) settle(answer func() error, counter *atomic.Uint64) {
+func (p *run) settle(answer func() error, counter *atomic.Uint64) {
 	if err := answer(); err != nil {
 		p.unsettled.Add(1)
 		p.warnSettle.Do(func() { log.Printf("WARN op=settle_failed err=%v", err) })
@@ -283,7 +358,8 @@ func (p *processor) settle(answer func() error, counter *atomic.Uint64) {
 	counter.Add(1)
 }
 
-func (p *processor) stats() Stats {
+// Stats returns the counts so far. It may be called from any goroutine.
+func (p *Processor) Stats() Stats {
 	return Stats{
 		Received:  p.received.Load(),
 		Acked:     p.acked.Load(),
@@ -298,7 +374,7 @@ func (p *processor) stats() Stats {
 }
 
 // report logs the counts every countInterval while messages arrive.
-func (p *processor) report(ctx context.Context) {
+func (p *Processor) report(ctx context.Context) {
 	ticker := time.NewTicker(countInterval)
 	defer ticker.Stop()
 	var last uint64
@@ -307,7 +383,7 @@ func (p *processor) report(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			stats := p.stats()
+			stats := p.Stats()
 			if stats.Received != last {
 				last = stats.Received
 				log.Printf("op=messages %s", stats)
