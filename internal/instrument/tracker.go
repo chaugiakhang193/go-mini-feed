@@ -67,9 +67,9 @@ func NewTracker(topics Topics, store Store) *Tracker {
 }
 
 // Define handles a 35=d packet. It publishes nothing. The exchange sends one
-// definition per instrument and board before the day starts. A definition
-// with another SendingTime starts a new day and forgets the book, the prices
-// and the totals. One with the same SendingTime is a copy and changes nothing.
+// definition per instrument and board before the day starts. A newer
+// SendingTime starts a new day and clears the book, prices and totals.
+// Definitions with the same or an older SendingTime leave the record intact.
 func (t *Tracker) Define(msg fix.Message) (processor.Result, error) {
 	f := fieldReader{msg: msg}
 	key := f.key()
@@ -77,7 +77,7 @@ func (t *Tracker) Define(msg fix.Message) (processor.Result, error) {
 	if f.err != nil {
 		return processor.Result{}, f.err
 	}
-	if r := t.lookup(key); r != nil && r.Definition.SentAt.Equal(definition.SentAt) {
+	if r := t.lookup(key); r != nil && !definition.SentAt.After(r.Definition.SentAt) {
 		return processor.Result{}, nil
 	}
 	r := &Record{Definition: definition}

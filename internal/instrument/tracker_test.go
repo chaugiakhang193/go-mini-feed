@@ -288,6 +288,18 @@ func TestDefinitionStartsANewDay(t *testing.T) {
 	assert.Equal(t, int64(24000), got.High)
 }
 
+func TestAnOlderDefinitionKeepsTheDay(t *testing.T) {
+	tr := defined(t)
+	refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000})
+
+	_, err := tr.Define(definitionAt(t, at.Add(-24*time.Hour)))
+	require.NoError(t, err)
+	got := refreshTrade(t, tr, sim.Fill{Price: 25100, Size: 100, TotalVolume: 200, TotalValue: 5_010_000})
+
+	require.NotNil(t, got.PrevCumVolume)
+	assert.Equal(t, int64(100), *got.PrevCumVolume)
+}
+
 // Six entries are not what makes a packet an order book.
 func TestRefreshReadsABookWithAnyNumberOfLevels(t *testing.T) {
 	tr := defined(t)
