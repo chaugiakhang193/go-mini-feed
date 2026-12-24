@@ -294,8 +294,10 @@ memory and asks Redis only for an instrument it does not know, at most every 5 s
 background, every 100 ms, and never waits for a write. Ctrl+C writes the rest before the process ends. After a `kill
 -9` the records can be up to 100 ms old. The first trade of an instrument may then report a `prev_cum_volume` that is
 too low, or a side taken from an older book. The records can also be ahead of the output, by the trades that were
-handled and not yet published. Those come again with a `prev_cum_volume` that already includes them. With Redis down the processor goes on from memory, logs
-`WARN op=record_write_failed` once, and writes the latest state of every instrument when Redis is back.
+handled and not yet published. Those come again with a `prev_cum_volume` that already includes them. With Redis down
+the processor goes on from memory, logs `WARN op=record_write_failed` once, and retries pending writes. If Redis comes
+back empty, the next book or trade packet for an instrument rebuilds both its definition and its day record. An
+instrument with no pending write and no new packets stays absent from Redis.
 
 At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
 exchange for every exchange named in the group file. A broker that is down at that moment stops the start-up with

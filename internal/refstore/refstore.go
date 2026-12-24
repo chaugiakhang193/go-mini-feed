@@ -185,11 +185,14 @@ func (s *Store) SaveDefinition(key instrument.Key, r instrument.Record) {
 	s.pending.definitions[redisKey(key)] = r.Definition
 }
 
-// SaveDay notes the day of r for the next write.
+// SaveDay notes the day and its definition for the next write. The definition
+// is needed to load the day if Redis has lost the record.
 func (s *Store) SaveDay(key instrument.Key, r instrument.Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pending.days[redisKey(key)] = savedDay{DefinedAt: r.Definition.SentAt, Day: r.Day}
+	k := redisKey(key)
+	s.pending.definitions[k] = r.Definition
+	s.pending.days[k] = savedDay{DefinedAt: r.Definition.SentAt, Day: r.Day}
 }
 
 // Close writes what is pending and closes the connections. Only one attempt

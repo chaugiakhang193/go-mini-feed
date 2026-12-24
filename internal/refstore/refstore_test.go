@@ -75,6 +75,22 @@ func TestASecondStoreLoadsWhatTheFirstSaved(t *testing.T) {
 	assert.Equal(t, expiry, server.DB(2).TTL("MAIN:XX000000AAA1"))
 }
 
+func TestSaveDayRestoresTheRecordAfterRedisIsEmptied(t *testing.T) {
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	save(first, record(25000))
+	eventuallyLoads(t, first, record(25000))
+
+	server.FlushAll()
+	want := record(25100)
+	first.SaveDay(key, want)
+	require.NoError(t, first.Close())
+
+	got, ok := open(t, server.Addr()).Load(key)
+	require.True(t, ok, "the next day write must restore the definition")
+	assert.Equal(t, want, got)
+}
+
 func TestCloseWritesWhatIsPending(t *testing.T) {
 	server := miniredis.RunT(t)
 	first := open(t, server.Addr())
@@ -173,12 +189,15 @@ func TestRecordsSurviveAnOutageOfRedis(t *testing.T) {
 func TestAFailedWriteDoesNotUndoANewerSave(t *testing.T) {
 	redis := miniredis.RunT(t)
 	s := open(t, redis.Addr())
+	want := record(25100)
+	want.Definition.Symbol = "AAB"
+	want.Definition.SentAt = sentAt.Add(24 * time.Hour)
 	var once sync.Once
 	redis.Server().SetPreHook(func(c *miniserver.Peer, command string, _ ...string) bool {
 		refused := false
 		if command == "SET" {
 			once.Do(func() {
-				save(s, record(25100))
+				save(s, want)
 				c.WriteError("LOADING")
 				refused = true
 			})
@@ -187,16 +206,15 @@ func TestAFailedWriteDoesNotUndoANewerSave(t *testing.T) {
 	})
 
 	save(s, record(25000))
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		got, ok, err := s.load(key)
-		assert.NoError(c, err)
-		assert.True(c, ok)
-		assert.NotZero(c, got.Day.Last)
+	require.Eventually(t, func() bool {
+		return redis.DB(2).Exists(redisKey(key))
 	}, 5*time.Second, 10*time.Millisecond)
 
-	got, _, err := s.load(key)
+	got, ok, err := s.load(key)
 	require.NoError(t, err)
-	assert.Equal(t, int64(25100), got.Day.Last)
+	require.True(t, ok)
+	assert.Equal(t, want.Definition, got.Definition)
+	assert.Equal(t, want.Day, got.Day)
 }
 
 // A Load must not hold a partition when the server takes the connection and
