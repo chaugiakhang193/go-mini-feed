@@ -155,22 +155,23 @@ func run(o options) (result, error) {
 	sender := make(chan error, 1)
 	go func() { sender <- send(sendCtx, port, o.rate, o.count, &sent) }()
 
-	switch o.scenario {
-	case scenarioSlow:
+	if o.scenario == scenarioSlow {
 		if err := <-sender; err != nil {
 			return result{}, err
 		}
 		time.Sleep(settle)
-	case scenarioStop:
+	} else {
 		time.Sleep(o.stopAfter)
-		stopSending()
+	}
+
+	stopping := time.Now()
+	stopSending()
+	cancel()
+	if o.scenario == scenarioStop {
 		if err := <-sender; err != nil {
 			return result{}, err
 		}
 	}
-
-	stopping := time.Now()
-	cancel()
 	out := <-done
 	stop := time.Since(stopping)
 	if out.err != nil {
@@ -210,7 +211,7 @@ func run(o options) (result, error) {
 }
 
 // send writes count datagrams to port at rate per second, or fewer when ctx
-// ends first. It sleeps only while it is ahead of the schedule. A sleep that
+// ends first. It waits only while it is ahead of the schedule. A wait that
 // overshoots does not lower the average rate.
 func send(ctx context.Context, port, rate, count int, sent *atomic.Uint64) error {
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
@@ -219,13 +220,20 @@ func send(ctx context.Context, port, rate, count int, sent *atomic.Uint64) error
 	}
 	defer conn.Close()
 	interval := time.Second / time.Duration(rate)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	start := time.Now()
 	for i := 1; i <= count; i++ {
+		if wait := time.Until(start.Add(time.Duration(i-1) * interval)); wait > 0 {
+			timer.Reset(wait)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-timer.C:
+			}
+		}
 		if ctx.Err() != nil {
 			return nil
-		}
-		if wait := time.Until(start.Add(time.Duration(i-1) * interval)); wait > 0 {
-			time.Sleep(wait)
 		}
 		if _, err := conn.Write([]byte("seq=" + strconv.Itoa(i))); err != nil {
 			return fmt.Errorf("send seq %d: %w", i, err)

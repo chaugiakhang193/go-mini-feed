@@ -477,8 +477,8 @@ go run ./labs/backpressure -scenario stop -drain 3s
 ```
 
 `slow` sends `-count` datagrams at `-rate` per second (10000 at 2000/s) to a publisher that manages about 1000 per
-second, waits 1 s and stops the gateway. `stop` keeps sending and stops the gateway after `-stop-after` (2 s), when the
-queue is full. With `-drain 0` the publisher is cancelled together with the listeners. That is the shape of a shutdown
+second, waits 1 s and stops the gateway. `stop` asks the sender and gateway to stop after `-stop-after` (2 s), when the
+queue is full. The sender can leave its wait between datagrams as soon as it gets that request. With `-drain 0` the publisher is cancelled together with the listeners. That is the shape of a shutdown
 whose drain runs on the cancelled context. `-drain 3s` gives the publisher the separate, bounded drain the gateway
 uses.
 
@@ -498,10 +498,10 @@ listener of the gateway. Ranges are the lowest and highest of the three runs.
 |---|---|---|---|---|---|---|---|---|---|
 | `slow` | waits | 10000 | 4994–5031 | 0 | 0 | 4969–5006 | 0 | 0 | true |
 | `slow` | drops | 10000 | 4865–4933 | 0 | 5067–5135 | 0 | 0 | 0 | true |
-| `stop -drain 0` | waits | 3999–4003 | 1553–1575 | 1001 | 0 | 1324–1337 | 102–115 | 1 | false |
-| `stop -drain 0` | drops | 3999–4001 | 1579–1675 | 914–1000 | 1412–1426 | 0 | 0 | 0 | true |
-| `stop -drain 3s` | waits | 3999–4001 | 2492–2580 | 0 | 0 | 1314–1404 | 102–106 | 1 | false |
-| `stop -drain 3s` | drops | 4000–4002 | 2555–2583 | 0 | 1418–1445 | 0 | 0 | 0 | true |
+| `stop -drain 0` | waits | 3998–4001 | 1521–1568 | 1000 | 0 | 1318–1374 | 105–119 | 1 | false |
+| `stop -drain 0` | drops | 3999–4002 | 1409–1585 | 916–1001 | 1501–1590 | 0 | 0–2 | 0 | true |
+| `stop -drain 3s` | waits | 4000–4002 | 2539–2567 | 0 | 0 | 1325–1342 | 102–119 | 1 | false |
+| `stop -drain 3s` | drops | 3999–4002 | 2467–2524 | 0 | 1476–1534 | 0 | 0 | 0 | true |
 
 A publisher that manages about 1000 packets per second loses about half of a 2000 per second feed whichever listener
 runs. The difference is where the loss shows. A listener that waits leaves it to the kernel. Only `/proc/net/udp`
@@ -509,13 +509,11 @@ counts it, and the gateway logs nothing about it. A listener that drops counts i
 `dropped=`, and the raw log of the gateway still gets the dropped packets. Either way `gaps` follows the loss, since the newest packets are the
 ones lost.
 
-With `-drain 0` the stop loses the queue, 1000 packets plus the one being published. The bounded drain sends them all
-and the stop takes about 1.2 s. A listener that waits also loses the packet it holds when it stops (`held=1`) and
-leaves about a hundred datagrams unread in the socket. A listener that drops has neither. It notices the stop at its
-next read deadline (100 ms in the lab), and the publisher keeps sending until then. Two of the `-drain 0` runs lost
-fewer than 1000 packets for that reason.
-
-To measure a listener that waits, check out the commit that added the lab.
+`stop_ms` measures from the stop request. With `-drain 0`, up to 1001 queued or in-flight packets were lost and the
+stop took 0–101 ms. With `-drain 3s`, the publisher sent all queued packets and the stop took 1188–1228 ms. The
+listener that waits held one packet and left 102–119 datagrams unread. The listener that drops held none and left
+at most two unread. The listener can wait for its next read deadline (100 ms in the lab) before it notices the
+stop, and the publisher can keep sending in that interval.
 
 ## Layout
 

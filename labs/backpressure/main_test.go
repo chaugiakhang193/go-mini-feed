@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,4 +101,21 @@ func TestLineWithoutTheKernelTable(t *testing.T) {
 
 	assert.Contains(t, line, " kernel_dropped=unknown ")
 	assert.Contains(t, line, " balanced=unknown ")
+}
+
+func TestStopCancelsThePauseBetweenDatagrams(t *testing.T) {
+	o := options{
+		scenario:  scenarioStop,
+		rate:      1,
+		count:     3,
+		queue:     10,
+		rcvbuf:    65536,
+		drain:     time.Second,
+		stopAfter: 100 * time.Millisecond,
+	}
+	started := time.Now()
+	r, err := run(o)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), r.sent)
+	assert.Less(t, time.Since(started), time.Second)
 }
