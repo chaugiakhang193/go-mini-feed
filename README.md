@@ -260,6 +260,8 @@ an argument cannot be changed on a queue that exists. A stack that was started b
 type without a handler. A `35=X` packet that arrives without its definition has no symbol. It is acknowledged and
 counted as `dropped.no_definition`. A few of them are normal when prices follow the definitions at once. The two kinds
 come from different multicast groups, and nothing orders one group behind another. `unsettled` messages got no answer and the broker delivers them again.
+`published` and `feed_processor_published_total` count outputs in batches the broker confirmed in full. A failed
+batch contributes zero even if some of its outputs already reached the broker.
 
 Both programs serve `/metrics` in the Prometheus text format and `/health` as JSON, the gateway on `127.0.0.1:9464`
 and the processor on `127.0.0.1:9465` (`--http` changes the address, and a second gateway for another market needs one
@@ -270,15 +272,18 @@ curl -s localhost:9464/metrics | grep ^feed_
 curl -s localhost:9465/health       # {"status":"ok"}
 ```
 
-`/health` answers 503 while a connection to the broker is gone or the broker
-[blocks publishers](https://www.rabbitmq.com/docs/connection-blocked), and names the connection. Redis is not part of
+`/health` answers 503 while a connection to the broker is gone, the processor has no active input subscription, or
+the broker [blocks publishers](https://www.rabbitmq.com/docs/connection-blocked). It names the affected component. Redis is not part of
 it, since the processor works without Redis. The replicas are not either, since the gateway never waits for them.
 `feed_gateway_queue_length` shows a broker that falls behind before a packet is dropped,
 `feed_gateway_dropped_total` the packets lost after that and `feed_gateway_unroutable_total` a queue that is missing.
 
-On Ctrl+C the processor stops receiving, the partitions finish what they hold for at most 3 seconds, and whatever is
-left returns to the queue. A processor that is killed loses nothing from the queue either: every message without an
-acknowledgement goes back.
+RabbitMQ can confirm processor outputs with no queue bound to receive them and then discard them. The gateway's
+`feed_gateway_unroutable_total` counts returns on the raw feed path. The processor does not request returns for its outputs.
+
+On Ctrl+C the processor stops receiving and gives queued work and output confirms up to 3 seconds. A handler or
+settlement already in progress can outlast this limit. Messages left without an acknowledgement return to the queue
+when the input connection closes.
 
 A broker that restarts does not end the processor. Both connections come back with the backoff of the gateway, and the
 processor declares the queue and subscribes again. The log shows `WARN op=source_lost` and `op=consumer_reconnected`.

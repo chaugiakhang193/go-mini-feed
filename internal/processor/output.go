@@ -71,7 +71,7 @@ func (p *run) fillBatch(batch []handled) []handled {
 func (p *run) publishBatch(ctx context.Context, batch []handled) {
 	published, err := p.send(ctx, batch)
 	if err != nil {
-		p.unsettled.Add(uint64(len(batch)))
+		p.leaveUnsettled(len(batch))
 		// The end of ctx is a stop and not a failure of the broker.
 		if ctx.Err() == nil {
 			p.fail(err)

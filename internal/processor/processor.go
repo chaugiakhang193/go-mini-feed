@@ -77,7 +77,8 @@ type Stats struct {
 	// connection was gone. The broker delivers them again.
 	Unsettled uint64
 
-	// Published counts the confirmed outputs.
+	// Published counts outputs in batches the broker confirmed in full.
+	// A partial batch contributes zero even if some outputs reached the broker.
 	Published uint64
 	// Skipped messages have a type without a handler. They are acked.
 	Skipped uint64
@@ -137,8 +138,8 @@ func New(cfg Config) *Processor {
 // keeps its message in the queue. A requeue would only bring it back to be
 // refused again.
 //
-// When ctx ends, what is queued is still handled for at most
-// cfg.DrainTimeout.
+// When ctx ends, cfg.DrainTimeout bounds the time to start more work or wait
+// for output confirms. An ongoing handler or settlement can outlast it.
 func (p *Processor) Serve(ctx context.Context, in Connection, redial func(context.Context) (Connection, error), out broker.Broker) error {
 	reports := make(chan struct{})
 	reportCtx, stopReports := context.WithCancel(ctx)
@@ -251,6 +252,7 @@ type counters struct {
 	requeued  atomic.Uint64
 	rejected  atomic.Uint64
 	unsettled atomic.Uint64
+	inFlight  atomic.Int64
 	published atomic.Uint64
 	skipped   atomic.Uint64
 	dropped   tally
@@ -286,6 +288,7 @@ func (t *tally) snapshot() map[string]uint64 {
 // tag 48, such as a heartbeat, goes to the partition of the empty key.
 func (p *run) dispatch(m broker.Message) {
 	p.received.Add(1)
+	p.inFlight.Add(1)
 	key, _ := fix.Scan(m.Body, fix.TagSecurityID)
 	if p.pool.Offer(key, m) {
 		return
@@ -301,7 +304,7 @@ func (p *run) dispatch(m broker.Message) {
 // left without an answer.
 func (p *run) handle(ctx context.Context, handlers map[string]Handler, m broker.Message) {
 	if ctx.Err() != nil {
-		p.unsettled.Add(1)
+		p.leaveUnsettled(1)
 		return
 	}
 	msg, err := fix.Decode(m.Body)
@@ -313,8 +316,9 @@ func (p *run) handle(ctx context.Context, handlers map[string]Handler, m broker.
 	p.types.add(msgType)
 	handler, ok := handlers[msgType]
 	if !ok {
-		p.skipped.Add(1)
-		p.settle(m.Ack, &p.acked)
+		if p.settle(m.Ack, &p.acked) {
+			p.skipped.Add(1)
+		}
 		return
 	}
 	result, err := handler(msg)
@@ -322,11 +326,10 @@ func (p *run) handle(ctx context.Context, handlers map[string]Handler, m broker.
 		p.reject(m, fmt.Errorf("type %s: %w", msgType, err))
 		return
 	}
-	if result.Dropped != "" && p.dropped.add(result.Dropped) == 1 {
-		log.Printf("WARN op=message_dropped reason=%s type=%s", result.Dropped, msgType)
-	}
 	if len(result.Outputs) == 0 {
-		p.settle(m.Ack, &p.acked)
+		if p.settle(m.Ack, &p.acked) && result.Dropped != "" && p.dropped.add(result.Dropped) == 1 {
+			log.Printf("WARN op=message_dropped reason=%s type=%s", result.Dropped, msgType)
+		}
 		return
 	}
 	// publishLoop empties the channel to the end. The send cannot hang.
@@ -347,15 +350,23 @@ func (p *run) reject(m broker.Message, err error) {
 	p.settle(m.Reject, &p.rejected)
 }
 
-// settle sends one answer to the broker and counts it. An answer that cannot
-// be sent leaves the message with the broker.
-func (p *run) settle(answer func() error, counter *atomic.Uint64) {
+// leaveUnsettled counts messages the broker can deliver again.
+func (p *run) leaveUnsettled(n int) {
+	p.unsettled.Add(uint64(n))
+	p.inFlight.Add(-int64(n))
+}
+
+// settle reports whether the answer was sent. A failed answer leaves the
+// message with the broker.
+func (p *run) settle(answer func() error, counter *atomic.Uint64) bool {
 	if err := answer(); err != nil {
-		p.unsettled.Add(1)
+		p.leaveUnsettled(1)
 		p.warnSettle.Do(func() { log.Printf("WARN op=settle_failed err=%v", err) })
-		return
+		return false
 	}
 	counter.Add(1)
+	p.inFlight.Add(-1)
+	return true
 }
 
 // Stats returns the counts so far. It may be called from any goroutine.

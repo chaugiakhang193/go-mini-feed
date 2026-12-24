@@ -294,6 +294,33 @@ func TestRunCountsAnAnswerThatWasNotSentAsUnsettled(t *testing.T) {
 	assert.Equal(t, uint64(1), stats.Unsettled)
 }
 
+func TestRunCountsSkippedAndDroppedOnlyAfterAck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "skipped", cfg: config()},
+		{name: "dropped", cfg: handleX(func(fix.Message) (Result, error) {
+			return Result{Dropped: "no_definition"}, nil
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &answers{err: errors.New("channel closed")}
+			m := tick(t, "XX01", 1, a)
+			src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+				deliver(m)
+				return nil
+			})
+			stats, err := runOnce(context.Background(), src, &output{log: &answers{}}, tc.cfg)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(1), stats.Unsettled)
+			assert.Zero(t, stats.Acked)
+			assert.Zero(t, stats.Skipped)
+			assert.Empty(t, stats.Dropped)
+		})
+	}
+}
+
 // A message is acknowledged after the broker has confirmed all of its outputs.
 func TestRunAcksWhatTheBrokerHasConfirmed(t *testing.T) {
 	a := &answers{}
