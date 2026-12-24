@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -17,6 +19,8 @@ import (
 // subscription but keeps the channel open. RabbitMQ does that when the queue
 // is deleted.
 var errCancelled = errors.New("the broker cancelled the consumer")
+
+var nextConsumerTag atomic.Uint64
 
 // Queue is the input of a Consumer.
 type Queue struct {
@@ -51,8 +55,10 @@ type Consumer struct {
 	conn  io.Closer
 	ch    inbox
 	// down gets the reason when the broker or the network closes the channel.
-	down     chan *amqp.Error
-	isClosed func() bool
+	down       chan *amqp.Error
+	cancelled  <-chan string
+	isClosed   func() bool
+	subscribed atomic.Bool
 }
 
 // DialConsumer connects once, declares q and its exchange, binds them and sets
@@ -96,8 +102,10 @@ func dialConsumerWith(ctx context.Context, cfg Config, q Queue, netDial func(net
 		}
 		return nil, fmt.Errorf("queue %s: %w", q.Name, err)
 	}
-	c.conn, c.ch, c.isClosed = conn, ch, conn.IsClosed
+	c.conn, c.ch = conn, ch
+	c.isClosed = func() bool { return ch.IsClosed() || conn.IsClosed() }
 	c.down = ch.NotifyClose(make(chan *amqp.Error, 1))
+	c.cancelled = ch.NotifyCancel(make(chan string, 1))
 	return c, nil
 }
 
@@ -124,24 +132,67 @@ func prepare(ch *amqp.Channel, q Queue) error {
 // The messages may be settled later and on other goroutines, until Close.
 //
 // Run returns nil when ctx ends. The broker sends no more messages then. The
-// channel stays open for the messages that deliver already has. Run returns an
-// error when the subscription ends any other way. Every message without an
-// answer is then delivered again to the next consumer of the queue, and
-// settling it here fails.
-func (c *Consumer) Run(ctx context.Context, deliver func(broker.Message)) error {
-	deliveries, err := c.ch.Consume(c.queue.Name, c.name, false, false, false, false, nil)
+// channel stays open for the messages that deliver already has. If an AMQP
+// call still holds Run after closeTimeout, Run closes the socket. When the
+// broker ends the subscription, Run returns an error.
+func (c *Consumer) Run(ctx context.Context, deliver func(broker.Message)) (err error) {
+	if ctx.Err() != nil {
+		return nil
+	}
+	finished, stopped := make(chan struct{}), make(chan struct{})
+	forced := false
+	stop := context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		timer := time.NewTimer(closeTimeout)
+		defer timer.Stop()
+		select {
+		case <-finished:
+		case <-timer.C:
+			forced = true
+			c.abort()
+		}
+	})
+	defer func() {
+		close(finished)
+		if !stop() {
+			<-stopped
+			if forced {
+				err = nil
+			}
+		}
+	}()
+
+	tag := c.name
+	if tag == "" {
+		tag = "feed-consumer-" + strconv.FormatUint(nextConsumerTag.Add(1), 10)
+	}
+	// A server cancellation can leave a notification from the last Run.
+	select {
+	case <-c.cancelled:
+	default:
+	}
+	deliveries, err := c.ch.Consume(c.queue.Name, tag, false, false, false, false, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("consume %s: %w", c.queue.Name, err)
 	}
+	c.subscribed.Store(true)
+	defer c.subscribed.Store(false)
 	for {
 		// A select with both cases ready picks one at random. The check keeps
 		// a busy queue from delaying the stop.
 		if ctx.Err() != nil {
-			return c.unsubscribe()
+			c.subscribed.Store(false)
+			return c.unsubscribe(tag)
 		}
 		select {
 		case <-ctx.Done():
 		case d, ok := <-deliveries:
+			if ctx.Err() != nil {
+				continue
+			}
 			if !ok {
 				return fmt.Errorf("consume %s: %w", c.queue.Name, c.reason())
 			}
@@ -150,12 +201,10 @@ func (c *Consumer) Run(ctx context.Context, deliver func(broker.Message)) error 
 	}
 }
 
-// unsubscribe tells the broker to send no more messages. A broker that does
-// not answer within closeTimeout has its connection closed.
-func (c *Consumer) unsubscribe() error {
-	timer := time.AfterFunc(closeTimeout, c.abort)
-	defer timer.Stop()
-	if err := c.ch.Cancel(c.name, false); err != nil && !errors.Is(err, amqp.ErrClosed) {
+// unsubscribe tells the broker to send no more messages while the channel
+// stays open for settlements already in progress.
+func (c *Consumer) unsubscribe(tag string) error {
+	if err := c.ch.Cancel(tag, false); err != nil && !errors.Is(err, amqp.ErrClosed) {
 		return fmt.Errorf("unsubscribe from %s: %w", c.queue.Name, err)
 	}
 	return nil
@@ -175,11 +224,14 @@ func (c *Consumer) reason() error {
 	}
 }
 
-// Health returns nil while the consumer has its connection. It may be called
-// from any goroutine.
+// Health returns nil while the consumer has an active subscription. It may be
+// called from any goroutine.
 func (c *Consumer) Health() error {
 	if c.isClosed != nil && c.isClosed() {
 		return errors.New("no connection to the broker")
+	}
+	if !c.subscribed.Load() || len(c.cancelled) != 0 {
+		return errors.New("no active subscription")
 	}
 	return nil
 }
