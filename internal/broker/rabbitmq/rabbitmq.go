@@ -125,7 +125,9 @@ func connect(ctx context.Context, cfg Config, uri string, netDial func(network, 
 	if err != nil {
 		return nil, err
 	}
-	s := &session{conn: conn, ch: ch, isClosed: conn.IsClosed}
+	s := &session{conn: conn, ch: ch, isClosed: func() bool {
+		return ch.IsClosed() || conn.IsClosed()
+	}}
 	go s.watchBlocked(cfg.VHost, conn.NotifyBlocked(make(chan amqp.Blocking, 1)))
 	if !cfg.Confirm {
 		return s, nil
@@ -260,6 +262,9 @@ func (c *Client) Publish(ctx context.Context, e broker.Envelope) error {
 				return nil
 			}
 			if ctx.Err() != nil {
+				if c.confirm {
+					c.dropSession()
+				}
 				return ctx.Err()
 			}
 			log.Printf("WARN op=publish_failed exchange=%s err=%v", e.Exchange, err)
@@ -280,11 +285,19 @@ func (c *Client) send(ctx context.Context, s *session, e broker.Envelope) error 
 	return s.ch.PublishWithContext(ctx, e.Exchange, e.RoutingKey, c.mandatory, false, msg)
 }
 
-// dropSession closes the connection of the failed session. Its close error
-// adds nothing to the publish error that led here.
+// dropSession retires a failed session. The operation that failed has the
+// error that explains why it was retired.
 func (c *Client) dropSession() {
-	c.sess.conn.Close()
+	s := c.sess
 	c.use(nil)
+	c.closeSession(s)
+}
+
+// closeSession collects the returns still buffered when a session ends.
+func (c *Client) closeSession(s *session) error {
+	err := c.closeConn(s.conn)
+	c.countReturns(s)
+	return err
 }
 
 // reconnect waits, opens a new session and repeats with a longer wait until
@@ -351,13 +364,13 @@ func (c *Client) open(ctx context.Context) (*session, error) {
 	}
 	for _, name := range c.exchanges {
 		if err := declareTopic(sess.ch, name); err != nil {
-			sess.conn.Close()
+			c.closeSession(sess)
 			return nil, err
 		}
 	}
 	for _, e := range c.unconfirmed {
 		if err := c.send(ctx, sess, e); err != nil {
-			sess.conn.Close()
+			c.closeSession(sess)
 			return nil, err
 		}
 	}
@@ -392,7 +405,7 @@ func (c *Client) Close() error {
 	if c.sess == nil {
 		return nil
 	}
-	conn := c.sess.conn
+	s := c.sess
 	c.use(nil)
-	return c.closeConn(conn)
+	return c.closeSession(s)
 }

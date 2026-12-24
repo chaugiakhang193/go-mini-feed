@@ -39,8 +39,8 @@ func confirmMode(ch *amqp.Channel) (receipts, error) {
 }
 
 // Sync waits until the broker has confirmed every message sent so far. A
-// message to a durable queue is then on disk. Without Config.Confirm there is
-// nothing to wait for, and Sync returns nil.
+// message to a durable queue is then on disk. Without Config.Confirm, Sync
+// only checks the session.
 //
 // When the session ends first, Sync connects again the way Publish does and
 // sends every unconfirmed message again, in order. The broker may have stored
@@ -58,9 +58,6 @@ func (c *Client) Sync(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !c.confirm {
-		return nil
-	}
 	defer c.watch(ctx)()
 	refusals := 0
 	for {
@@ -69,11 +66,16 @@ func (c *Client) Sync(ctx context.Context) error {
 			if err == nil {
 				return nil
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
 			}
+			// A NACK leaves its message at the head of unconfirmed. The next
+			// confirm on this session belongs to a different message.
 			log.Printf("WARN op=confirm_failed unconfirmed=%d vhost=%s err=%v", len(c.unconfirmed), c.vhost, err)
 			c.dropSession()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if refused(err) {
 				refusals++
 			}
@@ -100,7 +102,7 @@ func (c *Client) awaitConfirms(ctx context.Context) error {
 			if !ok {
 				return c.sess.reason()
 			}
-			c.countReturns()
+			c.countReturns(c.sess)
 			if !confirm.Ack {
 				return errNacked
 			}
@@ -116,10 +118,10 @@ func (c *Client) awaitConfirms(ctx context.Context) error {
 
 // countReturns counts the messages no queue is bound for. The broker returns
 // such a message before it confirms it.
-func (c *Client) countReturns() {
+func (c *Client) countReturns(s *session) {
 	for {
 		select {
-		case r, ok := <-c.sess.returns:
+		case r, ok := <-s.returns:
 			if !ok {
 				return
 			}
@@ -138,7 +140,7 @@ func (c *Client) countReturns() {
 // any goroutine.
 func (c *Client) Returned() uint64 { return c.returned.Load() }
 
-// lost reports whether the connection is known to be closed.
+// lost reports whether the channel or its connection has closed.
 func (s *session) lost() bool { return s.isClosed != nil && s.isClosed() }
 
 // reason says why the session ended.

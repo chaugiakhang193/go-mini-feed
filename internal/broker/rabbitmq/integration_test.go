@@ -75,6 +75,32 @@ func waitForDepth(t *testing.T, ch *amqp.Channel, queue string, want int) {
 	}, 5*time.Second, 10*time.Millisecond, "queue %s did not reach %d messages", queue, want)
 }
 
+func TestIntegrationIdleSyncReopensAClosedPublisherChannel(t *testing.T) {
+	cfg := requireBroker(t)
+	cfg.Confirm = true
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { c.Close() })
+	const exchange = "it_closed_publisher"
+	require.NoError(t, c.DeclareExchange(ctx, exchange))
+	openQueue(t, cfg, exchange, exchange+"_q")
+	old := c.sess
+	ch := old.ch.(*amqp.Channel)
+	err = ch.ExchangeDeclare(exchange, "fanout", true, false, false, false, nil)
+	var amqpErr *amqp.Error
+	require.ErrorAs(t, err, &amqpErr)
+	require.Equal(t, amqp.PreconditionFailed, amqpErr.Code)
+	require.True(t, ch.IsClosed())
+	require.False(t, old.conn.(*amqp.Connection).IsClosed())
+
+	assert.Error(t, c.Health())
+	require.NoError(t, c.Sync(ctx))
+	assert.NotSame(t, old, c.sess)
+	assert.NoError(t, c.Health())
+}
+
 func TestIntegrationPublishKeepsTheBytes(t *testing.T) {
 	cfg := requireBroker(t)
 	ctx := context.Background()

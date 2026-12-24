@@ -2,6 +2,10 @@ package rabbitmq
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,6 +163,73 @@ func TestSyncResendsAMessageTheBrokerCouldNotStore(t *testing.T) {
 	require.NoError(t, c.Sync(context.Background()))
 
 	assert.Equal(t, []string{"m2", "m3"}, second.bodies())
+}
+
+type cancelOnReturn struct {
+	io.Writer
+	cancel context.CancelFunc
+}
+
+func (w cancelOnReturn) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "op=message_unroutable ") {
+		w.cancel()
+	}
+	return w.Writer.Write(p)
+}
+
+func TestSyncReplaysAfterTakingANackDuringCancellation(t *testing.T) {
+	first := confirming(func(s *confirmingSession, n int) {
+		if n == 1 {
+			s.nack(n)
+			return
+		}
+		s.returns <- amqp.Return{Exchange: "ex", RoutingKey: "missing"}
+		s.ack(n)
+	})
+	second := confirming(ackAll)
+	c, _ := confirmingClient(first, second)
+	publishAll(t, c, "m1", "m2")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writer := log.Writer()
+	log.SetOutput(cancelOnReturn{Writer: writer, cancel: cancel})
+	t.Cleanup(func() { log.SetOutput(writer) })
+
+	require.ErrorIs(t, c.Sync(ctx), context.Canceled)
+	// The ACK still in the old session belongs to m2.
+	first.lose(nil)
+	require.NoError(t, c.Sync(context.Background()))
+	require.Equal(t, []string{"m1", "m2"}, second.bodies())
+}
+
+func TestPublishCountsBufferedReturnsWhenItDiscardsASession(t *testing.T) {
+	first := confirming(ackAll)
+	second := confirming(ackAll)
+	c, _ := confirmingClient(first, second)
+	publishAll(t, c, "m1")
+	first.returns <- amqp.Return{Exchange: "ex", RoutingKey: "missing"}
+	first.ch.publishErr = errors.New("write failed")
+
+	publishAll(t, c, "m2")
+	require.NoError(t, c.Sync(context.Background()))
+	require.NoError(t, c.Close())
+	assert.Equal(t, []string{"m1", "m2"}, second.bodies())
+	assert.Equal(t, uint64(1), c.Returned())
+}
+
+func TestPublishRetiresTheConfirmStreamAfterACanceledWrite(t *testing.T) {
+	first, second := confirming(func(*confirmingSession, int) {}), confirming(ackAll)
+	c, _ := confirmingClient(first, second)
+	publishAll(t, c, "m1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first.ch.onPublish = cancel
+	first.ch.publishErr = errors.New("write failed")
+	require.ErrorIs(t, c.Publish(ctx, broker.Envelope{Body: []byte("m2")}), context.Canceled)
+	require.Nil(t, c.sess)
+	assert.Empty(t, second.bodies(), "a canceled call does not reconnect")
+	require.NoError(t, c.Sync(context.Background()))
+	assert.Equal(t, []string{"m1"}, second.bodies())
 }
 
 // A publish to an exchange that does not exist closes the channel. Sending it

@@ -135,9 +135,16 @@ func (l *link) abort() {
 func (l *link) closeConn(conn io.Closer) error {
 	// The library has no timeout of its own for connection.close-ok. The timer
 	// closes the TCP connection, and the library returns an error.
-	timer := time.AfterFunc(closeTimeout, l.abort)
+	done := make(chan struct{})
+	timer := time.AfterFunc(closeTimeout, func() {
+		defer close(done)
+		l.abort()
+	})
 	err := conn.Close()
 	timedOut := !timer.Stop()
+	if timedOut {
+		<-done
+	}
 	if timedOut && err != nil {
 		return fmt.Errorf("broker did not confirm the close within %s: %w", closeTimeout, err)
 	}
