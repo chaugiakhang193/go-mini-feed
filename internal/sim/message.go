@@ -49,8 +49,7 @@ type Header struct {
 	Seq         int
 	SendingTime time.Time
 	// TimeOnly writes TransactTime (tag 60) as a time of day without a date.
-	// FIX wants a UTCTimestamp there. Feeds that send less exist, and the
-	// receiver has to find the date elsewhere.
+	// The packet still includes the date in SendingTime (tag 52).
 	TimeOnly bool
 }
 

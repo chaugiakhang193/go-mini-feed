@@ -223,9 +223,9 @@ one quote and this trade:
 ```
 
 The Go types of both messages are in `pkg/feed`. A topic exchange drops what no queue is bound for, so a consumer has
-to declare its queue before the messages come. Delivery is at least once: a message can arrive twice after a crash or a
-reconnection, and `seq` tells the copies apart. The first copy is the one to keep. A trade that is handled a second
-time has already been counted, and its `prev_cum_volume` and `side` can differ from the first copy.
+to declare its queue before the messages come. Delivery is at least once. A message can arrive twice after a crash or
+reconnection. Keep the first message of each type for a given `symbol`, `board`, `seq` and `time`. The sender starts
+`seq` at 1 again on restart. A trade processed twice can have a different `prev_cum_volume` or `side` in its second copy.
 
 `feed-consumer` is an example of such a consumer. It adds `unix_time`, the time of the trade in milliseconds, leaves out
 copies and publishes each trade on the Redis channel `match`:
@@ -299,6 +299,9 @@ the processor goes on from memory, logs `WARN op=record_write_failed` once, and 
 back empty, the next book or trade packet for an instrument rebuilds both its definition and its day record. An
 instrument with no pending write and no new packets stays absent from Redis.
 
+Run one processor per input queue. Two processors would split the packets of an instrument between them, and each would
+overwrite the records of the other.
+
 At start-up the gateway connects to RabbitMQ under the connection name `feed-gateway` and declares a durable topic
 exchange for every exchange named in the group file. A broker that is down at that moment stops the start-up with
 `op=broker_connect_failed` and no password in the message. Every packet is then published unchanged to the exchange
@@ -320,9 +323,9 @@ The gateway publishes persistent messages and waits for the broker to
 [confirm](https://www.rabbitmq.com/docs/confirms) them. It does not wait after every packet. It sends what is queued,
 at most 500 packets, and waits once for all of them. `published` counts confirmed packets. A connection that breaks
 before the confirm leaves the gateway without an answer, and it sends the unconfirmed packets again on the next one.
-Some of them can arrive twice, and `seq` tells the copies apart. A packet that no queue is bound for is confirmed too
-and then gone. The broker returns it first, and the gateway logs the first one as `WARN op=message_unroutable` and the
-total at the stop. The replicas get neither confirms nor persistent messages.
+Some of them can arrive twice. A packet that no queue is bound for is confirmed too and then gone. The broker returns
+it first, and the gateway logs the first one as `WARN op=message_unroutable` and the total at the stop. The replicas get
+neither confirms nor persistent messages.
 
 With `multiplexer.enabled: true` the gateway also connects to every vhost under `multiplexer.replicas`, under the
 connection name `feed-gateway-replica`. A replica that cannot be reached at start-up stops the start-up like the
@@ -441,8 +444,9 @@ go test -v ./labs/feedtraps
 A book is not known by its number of entries. Near a price limit one side has fewer levels, and three entries are not
 the six of a full book. MDEntryType (tag 269) says what an entry is. A time of day does not belong to the date on the
 clock of the receiver. That is wrong for a recorded packet that is replayed and for a packet read just after midnight.
-A sum of the trades a receiver has seen misses every lost packet. TotalVolumeTraded (tag 387) does not, and
-`cum_volume - prev_cum_volume - volume` is the volume that got lost.
+TotalVolumeTraded (tag 387) includes the trades the receiver has missed. A `cum_volume - prev_cum_volume` above `volume`
+means that trades in between are missing or came out of order. The volume missing so far is the highest `cum_volume` of
+the day minus the `volume` of every distinct trade. Late packets and copies do not change that result.
 
 `labs/mcastdump` needs no stack either. It joins the four groups of `configs/multicast/demo.yaml` and prints every
 datagram on one line with the group, the length, tag 34 and the message, SOH shown as `|`. Start it first, then the
@@ -511,19 +515,24 @@ To measure a listener that waits, check out the commit that added the lab.
 ## Layout
 
 ```
+cmd/feed-consumer/         downstream consumer: adds Unix time and publishes trades to Redis
 cmd/feed-gateway/          gateway: joins the groups, raw log, publishes to RabbitMQ, shutdown on Ctrl+C
 cmd/feed-processor/        processor: raw queue in, JSON trades and quotes out, one partition per instrument
 cmd/feed-sim/              exchange simulator: flags, UDP sockets, shutdown on Ctrl+C
 internal/broker/           the Broker interface the binaries publish through
+internal/broker/multiplexer/  primary and replica publishers
 internal/broker/rabbitmq/  RabbitMQ client: durable topic exchanges, publish, reconnect with backoff, consumer
 internal/config/           YAML + environment loading and validation
 internal/gateway/          one publisher for all listeners: routing, drain on shutdown
 internal/instrument/       per instrument state: definition, book, totals; FIX packets to JSON messages
 internal/fix/              FIX tag=value encoding, decoding and repeating groups
 internal/logger/           raw feed files per day, market and group
+internal/monitor/          health endpoints and Prometheus metrics
 internal/multicast/        interface choice, group join, receive buffer check, read loop
 internal/partition/        worker pool that keeps the order of each key
 internal/processor/        runs the handlers on the pool, publishes their output and answers the broker
+internal/refstore/         Redis persistence for instrument definitions and day records
+internal/relay/            validates, deduplicates and forwards trades
 internal/sim/              synthetic market: instruments, packets, order books, trades, scenarios, network faults
 pkg/feed/                  JSON messages the processor publishes, importable by consumers
 labs/rabbitmq/             RabbitMQ experiments, one program each

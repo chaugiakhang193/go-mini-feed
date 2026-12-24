@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -127,12 +128,28 @@ func TestRelaySkipsACopy(t *testing.T) {
 }
 
 func TestRelayRejectsWhatIsNotATrade(t *testing.T) {
+	var logged bytes.Buffer
+	output := log.Writer()
+	t.Cleanup(func() { log.SetOutput(output) })
+	log.SetOutput(&logged)
+
 	e := &events{}
+	quote, err := json.Marshal(feed.Quote{
+		Symbol: "AAA", Board: "MAIN", Seq: 2, Time: tradeTime, Bid1Px: 63900, Bid1Qty: 100,
+	})
+	require.NoError(t, err)
 
-	stats, _ := serve(t, e, nil, broker.Message{Body: []byte("8=FIX.4.4"), Settler: answer{id: "bad", events: e}}, trade(t, 1, tradeTime, e))
-
-	assert.Equal(t, Stats{Relayed: 1, Rejected: 1}, stats)
-	assert.Equal(t, events{"reject bad", "publish 1", "ack 1", "close"}, *e)
+	stats, sent := serve(t, e, nil,
+		broker.Message{Body: []byte("{}"), Settler: answer{id: "empty", events: e}},
+		broker.Message{Body: quote, Settler: answer{id: "quote", events: e}},
+		broker.Message{Body: []byte("8=FIX.4.4"), Settler: answer{id: "bad", events: e}},
+		trade(t, 1, tradeTime, e),
+	)
+	assert.Equal(t, Stats{Relayed: 1, Rejected: 3}, stats)
+	assert.Equal(t, events{"reject empty", "reject quote", "reject bad", "publish 1", "ack 1", "close"}, *e)
+	assert.Equal(t, 1, len(sent))
+	assert.Contains(t, logged.String(), "WARN op=message_rejected err=trade requires a symbol, board, time and positive volume")
+	assert.Equal(t, 1, bytes.Count(logged.Bytes(), []byte("op=message_rejected")))
 }
 
 func TestRelayHoldsTheTradeUntilItGoesThrough(t *testing.T) {

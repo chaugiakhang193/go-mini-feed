@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -93,7 +94,11 @@ func (r *Relay) Serve(ctx context.Context, src Source, redial func(context.Conte
 // passed on before ctx ends is left without an answer.
 func (r *Relay) handle(ctx context.Context, m broker.Message) {
 	var t Trade
-	if err := json.Unmarshal(m.Body, &t.Trade); err != nil {
+	err := json.Unmarshal(m.Body, &t.Trade)
+	if err == nil && (t.Symbol == "" || t.Board == "" || t.Time.IsZero() || t.Volume <= 0) {
+		err = errors.New("trade requires a symbol, board, time and positive volume")
+	}
+	if err != nil {
 		r.warnRejected.Do(func() { log.Printf("WARN op=message_rejected err=%v", err) })
 		r.settle(m.Reject, &r.stats.Rejected)
 		return

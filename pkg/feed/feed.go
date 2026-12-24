@@ -3,8 +3,8 @@
 //
 // Prices and values are whole currency units and sizes are shares, all as
 // integers. Seq is the sequence number (tag 34) of the packet a message was
-// made from. Delivery is at least once. A consumer that must not count a
-// message twice compares Seq and keeps the first copy.
+// made from. Delivery is at least once. Deduplicate messages of each type by
+// Symbol, Board, Seq and Time. Seq starts at 1 again when the sender restarts.
 package feed
 
 import "time"
@@ -37,9 +37,10 @@ type Trade struct {
 	CumVolume int64 `json:"cum_volume"`
 	CumValue  int64 `json:"cum_value"`
 	// PrevCumVolume is the CumVolume of the trade handled before this one, and
-	// null when there was none. CumVolume - PrevCumVolume above Volume means
-	// that trades in between are missing. A trade that is handled again finds
-	// its own total here.
+	// null when there was none. A difference above Volume means that trades in
+	// between are missing or came out of order. The volume missing so far is
+	// the highest CumVolume of the day minus the Volume of every distinct
+	// trade. A trade that is handled again can have another value here.
 	PrevCumVolume *int64 `json:"prev_cum_volume"`
 
 	// Open is left out while the opening price of the day is not known. High
