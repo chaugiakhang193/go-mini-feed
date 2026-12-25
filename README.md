@@ -247,7 +247,7 @@ it after trying this.
 The log of the processor counts the messages every 10 s and at the stop:
 
 ```
-op=processor_stopped received=10047 acked=10047 requeued=0 rejected=0 unsettled=0 published=10000 skipped=27 type.0=7 type.W=20 type.X=10000 type.d=20 stop_ms=0
+op=processor_stopped received=10047 acked=10047 requeued=0 rejected=0 unsettled=0 published=10000 skipped=27 type.0=7 type.W=20 type.X=10000 type.d=20
 ```
 
 `received` is the sum of the next four. `rejected` messages are not valid FIX or lack a field the handler needs. They
@@ -451,7 +451,8 @@ the six of a full book. MDEntryType (tag 269) says what an entry is. A time of d
 clock of the receiver. That is wrong for a recorded packet that is replayed and for a packet read just after midnight.
 TotalVolumeTraded (tag 387) includes the trades the receiver has missed. A `cum_volume - prev_cum_volume` above `volume`
 means that trades in between are missing or came out of order. The volume missing so far is the highest `cum_volume` of
-the day minus the `volume` of every distinct trade. Late packets and copies do not change that result.
+the day minus the sum of `volume` over distinct trades. A late trade can reduce the amount missing so far.
+The final amount is the same for any arrival order once the same set of distinct trades has arrived.
 
 `labs/mcastdump` needs no stack either. It joins the four groups of `configs/multicast/demo.yaml` and prints every
 datagram on one line with the group, the length, tag 34 and the message, SOH shown as `|`. Start it first, then the

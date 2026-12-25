@@ -152,6 +152,45 @@ func TestRelayRejectsWhatIsNotATrade(t *testing.T) {
 	assert.Equal(t, 1, bytes.Count(logged.Bytes(), []byte("op=message_rejected")))
 }
 
+func TestRelayRejectsEachInvalidTradeField(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		value any
+	}{
+		{name: "missing symbol", field: "symbol"},
+		{name: "missing board", field: "board"},
+		{name: "missing time", field: "time"},
+		{name: "zero volume", field: "volume", value: 0},
+		{name: "negative volume", field: "volume", value: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]any{
+				"symbol": "AAA",
+				"board":  "MAIN",
+				"time":   tradeTime,
+				"seq":    1,
+				"price":  64000,
+				"volume": 200,
+			}
+			if tc.value == nil {
+				delete(fields, tc.field)
+			} else {
+				fields[tc.field] = tc.value
+			}
+			body, err := json.Marshal(fields)
+			require.NoError(t, err)
+			e := &events{}
+
+			stats, sent := serve(t, e, nil, broker.Message{Body: body, Settler: answer{id: "1", events: e}})
+
+			assert.Equal(t, Stats{Rejected: 1}, stats)
+			assert.Empty(t, sent)
+			assert.Equal(t, events{"reject 1", "close"}, *e)
+		})
+	}
+}
+
 func TestRelayHoldsTheTradeUntilItGoesThrough(t *testing.T) {
 	e := &events{}
 
