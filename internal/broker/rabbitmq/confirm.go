@@ -40,7 +40,7 @@ func confirmMode(ch *amqp.Channel) (receipts, error) {
 
 // Sync waits until the broker has confirmed every message sent so far. A
 // message to a durable queue is then on disk. Without Config.Confirm, Sync
-// only checks the session.
+// returns nil immediately after checking for a closed client or an ended context.
 //
 // When the session ends first, Sync connects again the way Publish does and
 // sends every unconfirmed message again, in order. The broker may have stored
@@ -57,6 +57,9 @@ func (c *Client) Sync(ctx context.Context) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !c.confirm {
+		return nil
 	}
 	defer c.watch(ctx)()
 	refusals := 0

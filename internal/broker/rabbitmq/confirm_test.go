@@ -107,6 +107,27 @@ func TestSyncReturnsWhenEverythingIsConfirmed(t *testing.T) {
 	require.NoError(t, c.Sync(context.Background()), "nothing to wait for")
 }
 
+func TestSyncWithoutConfirmsDoesNotReconnect(t *testing.T) {
+	s := confirming(ackAll)
+	s.lose(amqp.ErrClosed)
+	waits := 0
+	c := &Client{wait: func(context.Context, time.Duration) error {
+		waits++
+		return context.DeadlineExceeded
+	}}
+	c.use(s.session)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	assert.NoError(t, c.Sync(ctx))
+	assert.Zero(t, waits)
+	assert.Same(t, s.session, c.sess)
+
+	cancel()
+	assert.ErrorIs(t, c.Sync(ctx), context.Canceled)
+	require.NoError(t, c.Close())
+	assert.ErrorIs(t, c.Sync(ctx), amqp.ErrClosed)
+}
+
 func TestSyncWaitsForTheLastConfirm(t *testing.T) {
 	s := confirming(func(s *confirmingSession, n int) {
 		if n < 3 {
