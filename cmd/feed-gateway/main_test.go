@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -63,6 +64,34 @@ func TestDialReplicasReturnsAnErrorWithoutLogKeys(t *testing.T) {
 	assert.True(t, strings.HasPrefix(err.Error(), "replica: dial 127.0.0.1:"), err.Error())
 	assert.Equal(t, 1, strings.Count(err.Error(), "/lab-replica"), err.Error())
 	assert.NotContains(t, err.Error(), "op=")
+}
+
+func TestCloseBrokerReportsReturnsCollectedDuringClose(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		closeErr error
+	}{
+		{name: "success"},
+		{name: "close error", closeErr: errors.New("close was not confirmed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			output := log.Writer()
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(output) })
+
+			var collected uint64
+			closeBroker(func() error {
+				collected = 1
+				return tc.closeErr
+			}, func() uint64 { return collected })
+
+			assert.Contains(t, logged.String(), "op=unroutable_total count=1")
+			if tc.closeErr != nil {
+				assert.Contains(t, logged.String(), "op=broker_close_failed err=close was not confirmed")
+			}
+		})
+	}
 }
 
 func TestRoutesFollowTheGroupFile(t *testing.T) {

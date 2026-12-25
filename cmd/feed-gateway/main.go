@@ -152,16 +152,21 @@ func main() {
 	// and the raw log can close.
 	rawErr := raw.Close()
 	log.Printf("op=raw_log_closed dropped=%d", raw.Dropped())
-	if n := client.Returned(); n > 0 {
-		log.Printf("WARN op=unroutable_total count=%d hint=no queue is bound for these messages", n)
-	}
 	// By the time the broker connections close, Run has counted unsent packets in unpublished.
-	if err := b.Close(); err != nil {
-		log.Printf("WARN op=broker_close_failed err=%v", err)
-	}
+	closeBroker(b.Close, client.Returned)
 	if err := errors.Join(runErr, rawErr); err != nil {
 		closeAll(conns)
 		log.Fatalf("op=gateway_failed err=%v", err)
+	}
+}
+
+func closeBroker(closeConnection func() error, returned func() uint64) {
+	if err := closeConnection(); err != nil {
+		log.Printf("WARN op=broker_close_failed err=%v", err)
+	}
+	// Close can collect more returns from the connection even when it reports an error.
+	if n := returned(); n > 0 {
+		log.Printf("WARN op=unroutable_total count=%d hint=no queue is bound for these messages", n)
 	}
 }
 
