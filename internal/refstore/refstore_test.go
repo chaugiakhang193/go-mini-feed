@@ -91,6 +91,80 @@ func TestSaveDayRestoresTheRecordAfterRedisIsEmptied(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestSaveDayKeepsTheDefinitionInRedisAndRefreshesItsTTL(t *testing.T) {
+	server := miniredis.RunT(t)
+	first, second := open(t, server.Addr()), open(t, server.Addr())
+	old := record(25000)
+	save(first, old)
+	eventuallyLoads(t, second, old)
+
+	newer := instrument.Record{
+		Definition: instrument.Definition{Symbol: "AAB", SentAt: sentAt.Add(24 * time.Hour)},
+	}
+	second.SaveDefinition(key, newer)
+	require.NoError(t, second.Close())
+	server.FastForward(time.Hour)
+	assert.Equal(t, expiry-time.Hour, server.DB(1).TTL(redisKey(key)))
+
+	old.Day.Last = 25100
+	first.SaveDay(key, old)
+	require.NoError(t, first.Close())
+
+	got, ok, err := open(t, server.Addr()).load(key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, newer.Definition, got.Definition)
+	assert.Empty(t, got.Day)
+	assert.Equal(t, expiry, server.DB(1).TTL(redisKey(key)))
+	assert.Equal(t, expiry, server.DB(2).TTL(redisKey(key)))
+}
+
+func TestSaveDefinitionTakesPriorityOverSaveDay(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
+			server := miniredis.RunT(t)
+			cfg := Config{Addr: server.Addr()}
+			s := &Store{
+				definitions: newClient(cfg, 1),
+				days:        newClient(cfg, 2),
+				pending:     newBatch(),
+			}
+			t.Cleanup(func() {
+				_ = s.definitions.Close()
+				_ = s.days.Close()
+			})
+			ctx := context.Background()
+			newer := instrument.Record{
+				Definition: instrument.Definition{Symbol: "AAB", SentAt: sentAt.Add(24 * time.Hour)},
+			}
+			s.SaveDefinition(key, newer)
+
+			old := record(25000)
+			if retry {
+				server.Server().SetPreHook(func(c *miniserver.Peer, command string, _ ...string) bool {
+					if command != "SET" {
+						return false
+					}
+					s.SaveDay(key, old)
+					c.WriteError("LOADING")
+					return true
+				})
+				require.ErrorContains(t, s.write(ctx), "LOADING")
+				server.Server().SetPreHook(nil)
+			} else {
+				s.SaveDay(key, old)
+			}
+			require.NoError(t, s.write(ctx))
+
+			got, ok, err := s.load(key)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, newer.Definition, got.Definition)
+			assert.Empty(t, got.Day)
+		})
+	}
+}
+
 func TestCloseWritesWhatIsPending(t *testing.T) {
 	server := miniredis.RunT(t)
 	first := open(t, server.Addr())

@@ -68,8 +68,13 @@ var _ instrument.Store = (*Store)(nil)
 // batch is what has to be written, by key. A later state replaces an earlier
 // one, and the size is limited by the number of instruments.
 type batch struct {
-	definitions map[string]instrument.Definition
-	days        map[string]savedDay
+	definitions map[string]pendingValue[instrument.Definition]
+	days        map[string]pendingValue[savedDay]
+}
+
+type pendingValue[V any] struct {
+	value         V
+	onlyIfMissing bool
 }
 
 // savedDay is a Day in Redis. The two databases are not written in one
@@ -80,7 +85,10 @@ type savedDay struct {
 }
 
 func newBatch() batch {
-	return batch{definitions: make(map[string]instrument.Definition), days: make(map[string]savedDay)}
+	return batch{
+		definitions: make(map[string]pendingValue[instrument.Definition]),
+		days:        make(map[string]pendingValue[savedDay]),
+	}
 }
 
 // quiet drops the log lines of the Redis library. It writes one per failed
@@ -182,7 +190,7 @@ func redisKey(k instrument.Key) string { return k.Board + ":" + k.SecurityID }
 func (s *Store) SaveDefinition(key instrument.Key, r instrument.Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pending.definitions[redisKey(key)] = r.Definition
+	s.pending.definitions[redisKey(key)] = pendingValue[instrument.Definition]{value: r.Definition}
 }
 
 // SaveDay notes the day and its definition for the next write. The definition
@@ -191,8 +199,17 @@ func (s *Store) SaveDay(key instrument.Key, r instrument.Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := redisKey(key)
-	s.pending.definitions[k] = r.Definition
-	s.pending.days[k] = savedDay{DefinedAt: r.Definition.SentAt, Day: r.Day}
+	b := &s.pending
+	b.keepDefinition(k, pendingValue[instrument.Definition]{value: r.Definition, onlyIfMissing: true})
+	b.days[k] = pendingValue[savedDay]{value: savedDay{DefinedAt: r.Definition.SentAt, Day: r.Day}}
+}
+
+// keepDefinition gives an explicit definition priority over a copy carried by a day.
+func (b *batch) keepDefinition(key string, definition pendingValue[instrument.Definition]) {
+	if pending, ok := b.definitions[key]; definition.onlyIfMissing && ok && !pending.onlyIfMissing {
+		return
+	}
+	b.definitions[key] = definition
 }
 
 // Close writes what is pending and closes the connections. Only one attempt
@@ -269,24 +286,33 @@ func (s *Store) write(ctx context.Context) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	maps.Copy(b.definitions, s.pending.definitions)
+	for key, definition := range s.pending.definitions {
+		b.keepDefinition(key, definition)
+	}
 	maps.Copy(b.days, s.pending.days)
 	s.pending = b
 	return err
 }
 
 // set writes the values as JSON in one round trip.
-func set[V any](ctx context.Context, db *redis.Client, values map[string]V) error {
+func set[V any](ctx context.Context, db *redis.Client, values map[string]pendingValue[V]) error {
 	if len(values) == 0 {
 		return nil
 	}
 	pipe := db.Pipeline()
 	for key, v := range values {
-		body, err := json.Marshal(v)
+		body, err := json.Marshal(v.value)
 		if err != nil {
 			return fmt.Errorf("encode %s: %w", key, err)
 		}
-		pipe.Set(ctx, key, body, expiry)
+		if v.onlyIfMissing {
+			// A day can restore a missing definition and renew its TTL. Redis
+			// may already hold a different definition for the same key.
+			pipe.SetNX(ctx, key, body, expiry)
+			pipe.Expire(ctx, key, expiry)
+		} else {
+			pipe.Set(ctx, key, body, expiry)
+		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("write %d records to db %d: %w", len(values), db.Options().DB, err)
