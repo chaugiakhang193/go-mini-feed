@@ -256,7 +256,10 @@ are not requeued, since the same bytes would fail again and come back forever. T
 `deployments/rabbitmq/definitions.json` sets that up. RabbitMQ
 [recommends policies](https://www.rabbitmq.com/docs/dlx) over queue arguments for dead lettering, since
 an argument cannot be changed on a queue that exists. A stack that was started before the policy was added needs
-`docker compose -f deployments/docker-compose.yml restart rabbitmq` to load it. `skipped` messages have a
+`docker compose -f deployments/docker-compose.yml restart rabbitmq` to load it. A message whose handler panics is
+rejected too and also counted as `panic.<type>` and in `feed_processor_panics_total`. The first panic of each type is
+logged with its stack. What the handler changed in memory before the panic stays. Errors that Go cannot recover from,
+such as running out of memory, still end the process. `skipped` messages have a
 type without a handler. A `35=X` packet that arrives without its definition has no symbol. It is acknowledged and
 counted as `dropped.no_definition`. A few of them are normal when prices follow the definitions at once. The two kinds
 come from different multicast groups, and nothing orders one group behind another. `unsettled` messages got no answer and the broker delivers them again.

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -35,7 +36,8 @@ type Source interface {
 
 // Handler handles the messages of one type. It decides what to publish and
 // leaves the publishing to the processor. An error means that the message can
-// never be handled, and the processor rejects it.
+// never be handled, and the processor rejects it. A panic counts as an error.
+// What the handler has changed before it stays changed.
 type Handler func(msg fix.Message) (Result, error)
 
 // Result is what a Handler makes of one message.
@@ -71,7 +73,8 @@ type Stats struct {
 	Acked uint64
 	// Requeued messages found their partition full and went back to the queue.
 	Requeued uint64
-	// Rejected messages are not valid FIX, or their handler returned an error.
+	// Rejected messages are not valid FIX, or their handler returned an error
+	// or panicked.
 	Rejected uint64
 	// Unsettled messages got no answer, because the processor stopped or the
 	// connection was gone. The broker delivers them again.
@@ -85,6 +88,9 @@ type Stats struct {
 	// Dropped counts by reason the messages that a handler gave no output for.
 	// They are acked.
 	Dropped map[string]uint64
+	// Panicked counts the handler panics by MsgType. The message counts as
+	// rejected, or as unsettled when the reject fails.
+	Panicked map[string]uint64
 	// Types counts the decoded messages by MsgType.
 	Types map[string]uint64
 }
@@ -256,6 +262,7 @@ type counters struct {
 	published atomic.Uint64
 	skipped   atomic.Uint64
 	dropped   tally
+	panicked  tally
 	types     tally
 
 	warnFull, warnRejected, warnSettle sync.Once
@@ -321,7 +328,15 @@ func (p *run) handle(ctx context.Context, handlers map[string]Handler, m broker.
 		}
 		return
 	}
-	result, err := handler(msg)
+	result, err := call(handler, msg)
+	if failure, ok := errors.AsType[*panicError](err); ok {
+		if p.panicked.add(msgType) == 1 {
+			key, _ := fix.Scan(m.Body, fix.TagSecurityID)
+			log.Printf("ERROR op=handler_panic type=%s security_id=%s err=%v\n%s", msgType, key, failure, failure.stack)
+		}
+		p.settle(m.Reject, &p.rejected)
+		return
+	}
 	if err != nil {
 		p.reject(m, fmt.Errorf("type %s: %w", msgType, err))
 		return
@@ -334,6 +349,30 @@ func (p *run) handle(ctx context.Context, handlers map[string]Handler, m broker.
 	}
 	// publishLoop empties the channel to the end. The send cannot hang.
 	p.outgoing <- handled{message: m, outputs: result.Outputs}
+}
+
+// panicError is a panic of a handler.
+type panicError struct {
+	value any
+	stack []byte
+}
+
+func (e *panicError) Error() string { return fmt.Sprint(e.value) }
+
+// call runs handler on msg and returns a panic as a *panicError. Without it
+// the process dies before the message has an answer. The broker then delivers
+// the message again, and the next process dies of it too.
+func call(handler Handler, msg fix.Message) (result Result, err error) {
+	// With GODEBUG=panicnil=1, recover returns nil after a panic(nil).
+	returned := false
+	defer func() {
+		if v := recover(); !returned {
+			result, err = Result{}, &panicError{value: v, stack: debug.Stack()}
+		}
+	}()
+	result, err = handler(msg)
+	returned = true
+	return result, err
 }
 
 // fail stops the run and makes it return err. Nothing is published
@@ -380,6 +419,7 @@ func (p *Processor) Stats() Stats {
 		Published: p.published.Load(),
 		Skipped:   p.skipped.Load(),
 		Dropped:   p.dropped.snapshot(),
+		Panicked:  p.panicked.snapshot(),
 		Types:     p.types.snapshot(),
 	}
 }
@@ -403,14 +443,17 @@ func (p *Processor) report(ctx context.Context) {
 	}
 }
 
-// String writes the counts as key=value pairs. The drop reasons and the types
-// come last, each sorted by name.
+// String writes the counts as key=value pairs. The drop reasons, the panics
+// and the types come last, each sorted by name.
 func (s Stats) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "received=%d acked=%d requeued=%d rejected=%d unsettled=%d published=%d skipped=%d",
 		s.Received, s.Acked, s.Requeued, s.Rejected, s.Unsettled, s.Published, s.Skipped)
 	for _, reason := range slices.Sorted(maps.Keys(s.Dropped)) {
 		fmt.Fprintf(&b, " dropped.%s=%d", reason, s.Dropped[reason])
+	}
+	for _, msgType := range slices.Sorted(maps.Keys(s.Panicked)) {
+		fmt.Fprintf(&b, " panic.%s=%d", msgType, s.Panicked[msgType])
 	}
 	for _, msgType := range slices.Sorted(maps.Keys(s.Types)) {
 		fmt.Fprintf(&b, " type.%s=%d", msgType, s.Types[msgType])

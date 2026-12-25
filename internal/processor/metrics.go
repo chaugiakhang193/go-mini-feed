@@ -12,12 +12,13 @@ var (
 	publishedTotal = monitor.Counter("feed_processor_published_total", "Outputs in fully confirmed batches. Partially confirmed batches contribute zero.")
 	skippedTotal   = monitor.Counter("feed_processor_skipped_total", "Acknowledged messages of a type without a handler.")
 	droppedTotal   = monitor.Counter("feed_processor_dropped_total", "Acknowledged messages without an output, by reason.", "reason")
+	panicsTotal    = monitor.Counter("feed_processor_panics_total", "Handler panics by type. A redelivered message can panic again.", "type")
 	unanswered     = monitor.Gauge("feed_processor_unanswered", "Received messages that still await an outcome.")
 )
 
 // Metrics returns the counts of p for a scrape.
 func (p *Processor) Metrics() prometheus.Collector {
-	families := []monitor.Family{receivedTotal, outcomesTotal, publishedTotal, skippedTotal, droppedTotal, unanswered}
+	families := []monitor.Family{receivedTotal, outcomesTotal, publishedTotal, skippedTotal, droppedTotal, panicsTotal, unanswered}
 	return monitor.Snapshot(families, func(emit monitor.Emit) {
 		s := p.Stats()
 		emit(receivedTotal, float64(s.Received))
@@ -29,6 +30,9 @@ func (p *Processor) Metrics() prometheus.Collector {
 		emit(skippedTotal, float64(s.Skipped))
 		for reason, n := range s.Dropped {
 			emit(droppedTotal, float64(n), reason)
+		}
+		for msgType, n := range s.Panicked {
+			emit(panicsTotal, float64(n), msgType)
 		}
 		emit(unanswered, float64(p.inFlight.Load()))
 	})

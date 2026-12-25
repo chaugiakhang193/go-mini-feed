@@ -23,12 +23,14 @@ func TestMetricsShowTheStats(t *testing.T) {
 			return Result{Outputs: []broker.Envelope{{}, {}}}, nil
 		case "2":
 			return Result{Dropped: "no_definition"}, nil
-		default:
+		case "3":
 			return Result{}, errors.New("no price")
+		default:
+			panic("no level")
 		}
 	}))
 	src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
-		for seq := 1; seq <= 3; seq++ {
+		for seq := 1; seq <= 4; seq++ {
 			deliver(tick(t, "XX01", seq, a))
 		}
 		return nil
@@ -43,15 +45,18 @@ feed_processor_dropped_total{reason="no_definition"} 1
 # HELP feed_processor_outcomes_total Messages by what became of them.
 # TYPE feed_processor_outcomes_total counter
 feed_processor_outcomes_total{outcome="acked"} 2
-feed_processor_outcomes_total{outcome="rejected"} 1
+feed_processor_outcomes_total{outcome="rejected"} 2
 feed_processor_outcomes_total{outcome="requeued"} 0
 feed_processor_outcomes_total{outcome="unsettled"} 0
+# HELP feed_processor_panics_total Handler panics by type. A redelivered message can panic again.
+# TYPE feed_processor_panics_total counter
+feed_processor_panics_total{type="X"} 1
 # HELP feed_processor_published_total Outputs in fully confirmed batches. Partially confirmed batches contribute zero.
 # TYPE feed_processor_published_total counter
 feed_processor_published_total 2
 # HELP feed_processor_received_total Messages received from the input queue.
 # TYPE feed_processor_received_total counter
-feed_processor_received_total 3
+feed_processor_received_total 4
 # HELP feed_processor_skipped_total Acknowledged messages of a type without a handler.
 # TYPE feed_processor_skipped_total counter
 feed_processor_skipped_total 0

@@ -227,6 +227,54 @@ func TestRunRejectsWhatItCannotDecode(t *testing.T) {
 	assert.Equal(t, uint64(1), stats.Rejected)
 }
 
+// The runtime can be told to report panic(nil) as no panic at all. The message
+// still has to be rejected.
+func TestCallReportsAPanicWithoutAValue(t *testing.T) {
+	for _, setting := range []string{"panicnil=0", "panicnil=1"} {
+		t.Run(setting, func(t *testing.T) {
+			t.Setenv("GODEBUG", setting)
+
+			_, err := call(func(fix.Message) (Result, error) { panic(nil) }, fix.Message{})
+
+			var failure *panicError
+			require.ErrorAs(t, err, &failure)
+			assert.NotEmpty(t, failure.stack)
+		})
+	}
+}
+
+// A handler that panics loses its message, not the process. The messages behind
+// it on the same partition are handled, and the stack is logged once.
+func TestRunRejectsAMessageWhoseHandlerPanics(t *testing.T) {
+	var logged bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(writer) })
+	a := &answers{}
+	cfg := handleX(func(msg fix.Message) (Result, error) {
+		if seq, _ := msg.Get(fix.TagMsgSeqNum); seq == "2" || seq == "3" {
+			var levels []int
+			_ = levels[len(seq)]
+		}
+		return Result{}, nil
+	})
+	cfg.Partitions = 1
+	q := &queue{}
+	for seq := 1; seq <= 4; seq++ {
+		q.messages = append(q.messages, tick(t, "XX01", seq, a))
+	}
+
+	stats, err := runUntilSent(t, q, cfg)
+
+	require.NoError(t, err)
+	checkSum(t, stats)
+	assert.Equal(t, []string{"ack XX01#1", "reject XX01#2", "reject XX01#3", "ack XX01#4"}, a.list)
+	assert.Equal(t, uint64(2), stats.Rejected)
+	assert.Equal(t, map[string]uint64{"X": 2}, stats.Panicked)
+	assert.Equal(t, 1, strings.Count(logged.String(), "op=handler_panic type=X security_id=XX01 err=runtime error: index out of range"))
+	assert.Contains(t, logged.String(), "TestRunRejectsAMessageWhoseHandlerPanics.func", "the stack names the handler")
+}
+
 // The worker holds the first message and one more fits in the buffer. The
 // third goes back to the broker while the source keeps running.
 func TestRunRequeuesWhenAPartitionIsFull(t *testing.T) {
@@ -525,9 +573,9 @@ func TestRunCountsWhatHasNoOutput(t *testing.T) {
 func TestStatsStringSortsTheNames(t *testing.T) {
 	s := Stats{
 		Received: 6, Acked: 3, Requeued: 1, Rejected: 1, Unsettled: 1, Published: 2, Skipped: 1,
-		Dropped: map[string]uint64{"b": 1, "a": 2}, Types: map[string]uint64{"d": 1, "X": 2},
+		Dropped: map[string]uint64{"b": 1, "a": 2}, Panicked: map[string]uint64{"X": 1}, Types: map[string]uint64{"d": 1, "X": 2},
 	}
 
 	assert.Equal(t, "received=6 acked=3 requeued=1 rejected=1 unsettled=1 published=2 skipped=1"+
-		" dropped.a=2 dropped.b=1 type.X=2 type.d=1", s.String())
+		" dropped.a=2 dropped.b=1 panic.X=1 type.X=2 type.d=1", s.String())
 }
