@@ -465,6 +465,15 @@ means that trades in between are missing or came out of order. The volume missin
 the day minus the sum of `volume` over distinct trades. A late trade can reduce the amount missing so far.
 The final amount is the same for any arrival order once the same set of distinct trades has arrived.
 
+`labs/racetraps` needs no stack either. Goroutines that share a logger with the buffer of its unfinished line write over
+the lines of each other. The test starts this mistake in a process of its own and expects the race detector to report it.
+Without `-race` the test passes and only counts the wrong lines, 702 to 12952 of 160000 in 40 runs. A logger that
+builds each line in a buffer of its own has nothing to share:
+
+```bash
+go test -race -v ./labs/racetraps
+```
+
 `labs/mcastdump` needs no stack either. It joins the four groups of `configs/multicast/demo.yaml` and prints every
 datagram on one line with the group, the length, tag 34 and the message, SOH shown as `|`. Start it first, then the
 simulator in a second terminal:
@@ -554,6 +563,7 @@ pkg/feed/                  JSON messages the processor publishes, importable by 
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder
 labs/feedtraps/            mistakes in reading books, times and totals next to the tracker
+labs/racetraps/            a data race in a shared logger next to one without shared state
 labs/mcastdump/            prints the datagrams of the multicast groups as they arrive
 labs/backpressure/         packet loss behind a slow publisher and at shutdown, without a broker
 configs/                   config.yaml and one multicast file per market

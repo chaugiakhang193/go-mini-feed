@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 )
 
 const testDeadline = 100 * time.Millisecond
@@ -134,6 +136,24 @@ func TestRunStopsWithinADeadlineWhenIdle(t *testing.T) {
 
 	assert.NoError(t, waitRun(t, done, 3*testDeadline))
 	assert.LessOrEqual(t, time.Since(cancelled), 3*testDeadline)
+}
+
+func TestRunStopsWithinTheConfiguredDeadline(t *testing.T) {
+	app, err := config.LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+	deadline := app.Gateway.ReadDeadline
+	require.LessOrEqual(t, deadline, 500*time.Millisecond)
+
+	conn, _ := listenLoopback(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := start(ctx, NewListener("price", conn, deadline, nil), make(chan Packet))
+	time.Sleep(testDeadline / 2)
+	cancel()
+	cancelled := time.Now()
+
+	assert.NoError(t, waitRun(t, done, 2*deadline))
+	// The margin is for a busy machine. Run itself waits for one deadline.
+	assert.LessOrEqual(t, time.Since(cancelled), deadline+testDeadline)
 }
 
 func TestRunReturnsNilOnceTheSocketIsClosed(t *testing.T) {
