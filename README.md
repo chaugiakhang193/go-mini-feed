@@ -390,6 +390,7 @@ go run ./labs/rabbitmq/reconnect -scenario outage
 go run ./labs/rabbitmq/reconnect -scenario leak
 go run ./labs/rabbitmq/replicafanout -scenario order
 go run ./labs/rabbitmq/replicafanout -scenario missing
+go run ./labs/rabbitmq/requeue
 
 # keyorder seeds the input queue, runs the pool, then audits the results per key
 go run ./labs/rabbitmq/keyorder -phase seed
@@ -417,6 +418,7 @@ go run ./labs/rabbitmq/replicaaudit -phase audit
 | `replicaaudit` | 6170 packets with the replica vhost closed for about 10 s in the middle. The replica gets 4120 of them, the gateway counts the other 2050 as skipped or failed, and every message the replica holds is in primary order with none extra (`verdict=ok`). |
 | `reconnect` | The connection is cut for 2 s. A watcher that gives up after three dials and keeps receiving from its closed `NotifyClose` channel wakes 5 to 11 million times in the next second, uses a full core and stays disconnected. One that dials until it succeeds and registers a new channel wakes once. After 20 channel errors, each answered with a new connection, 21 connections are open. With a `Close` of the old one first there is 1. |
 | `replicafanout` | Two ways to copy a stream to a second broker, with at most 1000 messages in flight. At 1000 messages per second a goroutine per message delivers between 265 and 1187 of 5000 out of order. One goroutine that reads a channel delivers none out of order. When every 200th message goes to an exchange the replica does not have, the 404 closes the channel, and 8 to 182 of the 4975 other messages are lost with it. Both counts vary by run and were higher on a busy machine. With the exchange declared nothing is lost. |
+| `requeue` | The queue holds messages 1 to 6. The lab takes 1 to 3 and gives them back. After the channel closes, or after a nack in the order 1 2 3, the next read gives 1 2 3 4 5 6. A nack in the order 3 2 1 shows the difference between the queue types. A classic queue still reads 1 2 3 4 5 6, the [old places](https://www.rabbitmq.com/docs/nack). A quorum queue reads 3 2 1 4 5 6, since it delivers returned messages first and [in the order they came back](https://www.rabbitmq.com/docs/quorum-queues#returned-messages). In `keyorder` the newer messages have already been delivered, and a requeued one comes behind them. |
 
 The two programs were also run through broker faults, with 400 to 500 packets per second going in:
 
