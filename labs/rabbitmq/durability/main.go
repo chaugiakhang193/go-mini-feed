@@ -7,7 +7,11 @@
 //
 //	go run ./labs/rabbitmq/durability -phase publish
 //	docker compose -f deployments/docker-compose.yml restart rabbitmq
+//	make up
 //	go run ./labs/rabbitmq/durability -phase count
+//
+// The restart command returns before the broker accepts connections. make up
+// waits until it is healthy.
 package main
 
 import (

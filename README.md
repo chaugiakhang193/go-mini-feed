@@ -400,6 +400,7 @@ go run ./labs/rabbitmq/keyorder -phase audit
 # durability runs in two phases with a broker restart in between
 go run ./labs/rabbitmq/durability -phase publish
 docker compose -f deployments/docker-compose.yml restart rabbitmq
+make up        # the restart returns before the broker accepts connections
 go run ./labs/rabbitmq/durability -phase count
 
 # replicaaudit binds its queue in both vhosts, then audits a gateway run with multiplexer.enabled
