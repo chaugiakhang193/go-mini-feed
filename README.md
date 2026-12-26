@@ -390,6 +390,7 @@ go run ./labs/rabbitmq/reconnect -scenario outage
 go run ./labs/rabbitmq/reconnect -scenario leak
 go run ./labs/rabbitmq/resubscribe
 go run ./labs/rabbitmq/publishretry
+go run ./labs/rabbitmq/memoryalarm     # needs the commands below in a second terminal
 go run ./labs/rabbitmq/replicafanout -scenario order
 go run ./labs/rabbitmq/replicafanout -scenario missing
 go run ./labs/rabbitmq/requeue
@@ -421,6 +422,19 @@ sleep 10
 docker exec $C rabbitmqctl clear_vhost_limits -p /lab-replica
 ```
 
+`memoryalarm` waits up to a minute for a memory alarm. It does not change the broker itself. Start it, then raise the
+alarm and clear it in a second terminal. The second `set_vm_memory_high_watermark` puts back 0.6, the watermark RabbitMQ
+4.3.6 starts with. `check_alarms` exits with 0 once no alarm is left. An alarm that stays on blocks every publisher of
+the broker:
+
+```bash
+C=go-mini-feed-rabbitmq-1
+docker exec $C rabbitmqctl set_vm_memory_high_watermark absolute 1MB
+sleep 8
+docker exec $C rabbitmqctl set_vm_memory_high_watermark 0.6
+docker exec $C rabbitmq-diagnostics check_alarms
+```
+
 | Lab | Result |
 |---|---|
 | `unroutable` | Publishing to an exchange with no queue bound returns `nil` and the broker drops the message. A queue bound afterwards holds only the message published after the bind. |
@@ -433,6 +447,7 @@ docker exec $C rabbitmqctl clear_vhost_limits -p /lab-replica
 | `reconnect` | The connection is cut for 2 s. A watcher that gives up after three dials and keeps receiving from its closed `NotifyClose` channel wakes 5 to 11 million times in the next second, uses a full core and stays disconnected. One that dials until it succeeds and registers a new channel wakes once. After 20 channel errors, each answered with a new connection, 21 connections are open. With a `Close` of the old one first there is 1. |
 | `resubscribe` | 100 messages before the connection is cut and 100 after the consumer has dialed again. A consumer that opens a new connection and a new channel without calling `Consume` looks healthy, with both of them open. The queue has no consumer, all 100 new messages wait in it and none is received. One that also calls `Consume` receives all 100. |
 | `publishretry` | 1000 messages at 250 per second, the connection cut for 2 s, a queue in memory in front of the publisher. A publisher that makes three attempts 40 ms apart and goes on to the next message loses 22 to 23 of them, although the queue has room for all. One that keeps the message until it is confirmed loses none. Its queue grows to 599 to 608 messages and is empty 1.1 to 1.8 s after the broker is back. In two of seven runs one message arrived twice, since the cut took its confirm. With room for only 100 the queue decides. The publisher that keeps its message drops 500 to 525 at the full queue. The other one drops 379 to 403 and loses 22 to 23, since giving up frees room. In every run arrived, lost and dropped add up to 1000. |
+| `memoryalarm` | 300 messages for each of two publishers in 3 s of a memory alarm. The broker has stopped reading from both connections. For the publisher that checks the error of `Publish`, all 300 calls return `nil` and its queue holds nothing. The other one gets a `connection.blocked` notice after its first message, sees that the confirm is overdue after 1 s and holds the other 299. Waiting for the confirm is enough to hold them. The notice tells the publisher the reason. After the alarm all 300 messages of each arrive. Until then those of the first publisher exist only in socket buffers. RabbitMQ 4.3.6 sends the [notice](https://www.rabbitmq.com/docs/connection-blocked) only to a connection that publishes during the alarm. |
 | `replicafanout` | Two ways to copy a stream to a second broker, with at most 1000 messages in flight. At 1000 messages per second a goroutine per message delivers between 265 and 1187 of 5000 out of order. One goroutine that reads a channel delivers none out of order. When every 200th message goes to an exchange the replica does not have, the 404 closes the channel, and 8 to 182 of the 4975 other messages are lost with it. Both counts vary by run and were higher on a busy machine. With the exchange declared nothing is lost. |
 | `requeue` | The queue holds messages 1 to 6. The lab takes 1 to 3 and gives them back. After the channel closes, or after a nack in the order 1 2 3, the next read gives 1 2 3 4 5 6. A nack in the order 3 2 1 shows the difference between the queue types. A classic queue still reads 1 2 3 4 5 6, the [old places](https://www.rabbitmq.com/docs/nack). A quorum queue reads 3 2 1 4 5 6, since it delivers returned messages first and [in the order they came back](https://www.rabbitmq.com/docs/quorum-queues#returned-messages). In `keyorder` the newer messages have already been delivered, and a requeued one comes behind them. |
 
