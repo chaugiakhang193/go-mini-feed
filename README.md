@@ -486,6 +486,7 @@ that takes `-delay` for every publish, feeds them over a UDP socket on `127.0.0.
 go run ./labs/backpressure -scenario slow
 go run ./labs/backpressure -scenario stop -drain 0
 go run ./labs/backpressure -scenario stop -drain 3s
+go run ./labs/backpressure -scenario slow -listener waits
 ```
 
 `slow` sends `-count` datagrams at `-rate` per second (10000 at 2000/s) to a publisher that manages about 1000 per
@@ -503,17 +504,17 @@ equals published + unpublished + app_dropped + kernel_dropped + unread. The rece
 of a second.
 
 The table below has three runs of each scenario with the default flags (`-rate 2000 -delay 1ms -queue 1000 -rcvbuf
-65536`), Go 1.26.5, Linux 6.18 on WSL2. "Waits" is a listener that blocks until the queue has room, "drops" is the
-listener of the gateway. Ranges are the lowest and highest of the three runs.
+65536`), Go 1.26.5, Linux 6.18 on WSL2. `-listener waits` blocks until the queue has room. `-listener drops`, the default,
+is the listener of the gateway. Ranges are the lowest and highest of the three runs.
 
 | Scenario | Listener | sent | published | unpublished | app_dropped | kernel_dropped | unread | held | balanced |
 |---|---|---|---|---|---|---|---|---|---|
-| `slow` | waits | 10000 | 4994–5031 | 0 | 0 | 4969–5006 | 0 | 0 | true |
-| `slow` | drops | 10000 | 4865–4933 | 0 | 5067–5135 | 0 | 0 | 0 | true |
-| `stop -drain 0` | waits | 3998–4001 | 1521–1568 | 1000 | 0 | 1318–1374 | 105–119 | 1 | false |
-| `stop -drain 0` | drops | 3999–4002 | 1409–1585 | 916–1001 | 1501–1590 | 0 | 0–2 | 0 | true |
-| `stop -drain 3s` | waits | 4000–4002 | 2539–2567 | 0 | 0 | 1325–1342 | 102–119 | 1 | false |
-| `stop -drain 3s` | drops | 3999–4002 | 2467–2524 | 0 | 1476–1534 | 0 | 0 | 0 | true |
+| `slow` | waits | 10000 | 4866–4892 | 0 | 0 | 5108–5134 | 0 | 0 | true |
+| `slow` | drops | 10000 | 4767–4905 | 0 | 5095–5233 | 0 | 0 | 0 | true |
+| `stop -drain 0` | waits | 3999–4002 | 1531–1563 | 1001 | 0 | 1321–1361 | 105–116 | 1 | false |
+| `stop -drain 0` | drops | 3998–4001 | 1578–1593 | 916–1001 | 1411–1503 | 0 | 0–1 | 0 | true |
+| `stop -drain 3s` | waits | 3999–4001 | 2500–2552 | 0 | 0 | 1343–1382 | 105–116 | 1 | false |
+| `stop -drain 3s` | drops | 3999–4002 | 2459–2556 | 0 | 1446–1540 | 0 | 0 | 0 | true |
 
 A publisher that manages about 1000 packets per second loses about half of a 2000 per second feed whichever listener
 runs. The difference is where the loss shows. A listener that waits leaves it to the kernel. Only `/proc/net/udp`
@@ -522,9 +523,9 @@ counts it, and the gateway logs nothing about it. A listener that drops counts i
 ones lost.
 
 `stop_ms` measures from the stop request. With `-drain 0`, up to 1001 queued or in-flight packets were lost and the
-stop took 0–101 ms. With `-drain 3s`, the publisher sent all queued packets and the stop took 1188–1228 ms. The
-listener that waits held one packet and left 102–119 datagrams unread. The listener that drops held none and left
-at most two unread. The listener can wait for its next read deadline (100 ms in the lab) before it notices the
+stop took 0–100 ms. With `-drain 3s`, the publisher sent all queued packets and the stop took 1177–1223 ms. The
+listener that waits held one packet and left 105–116 datagrams unread. The listener that drops held none and left
+at most one unread. The listener can wait for its next read deadline (100 ms in the lab) before it notices the
 stop, and the publisher can keep sending in that interval.
 
 ## Layout

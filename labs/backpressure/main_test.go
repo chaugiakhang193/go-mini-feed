@@ -97,7 +97,7 @@ func TestHeld(t *testing.T) {
 }
 
 func TestLineWithoutTheKernelTable(t *testing.T) {
-	line := result{sent: 3, published: 3}.line("slow")
+	line := result{sent: 3, published: 3}.line(options{scenario: scenarioSlow, listener: listenerDrops})
 
 	assert.Contains(t, line, " kernel_dropped=unknown ")
 	assert.Contains(t, line, " balanced=unknown ")
@@ -106,6 +106,7 @@ func TestLineWithoutTheKernelTable(t *testing.T) {
 func TestStopCancelsThePauseBetweenDatagrams(t *testing.T) {
 	o := options{
 		scenario:  scenarioStop,
+		listener:  listenerDrops,
 		rate:      1,
 		count:     3,
 		queue:     10,
@@ -118,4 +119,30 @@ func TestStopCancelsThePauseBetweenDatagrams(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1), r.sent)
 	assert.Less(t, time.Since(started), time.Second)
+}
+
+func TestWaitingListenerLeavesTheLossToTheKernel(t *testing.T) {
+	o := options{
+		scenario: scenarioSlow,
+		listener: listenerWaits,
+		rate:     5000,
+		count:    2000,
+		delay:    2 * time.Millisecond,
+		queue:    10,
+		rcvbuf:   4096,
+		drain:    time.Second,
+	}
+	r, err := run(o)
+	require.NoError(t, err)
+	assert.Zero(t, r.appDropped)
+	assert.NotZero(t, r.gaps)
+	if r.kernelKnown {
+		assert.NotZero(t, r.kernelDropped)
+	}
+}
+
+func TestValidateRejectsAnUnknownListener(t *testing.T) {
+	err := options{scenario: scenarioSlow, listener: "sleeps", rate: 1, count: 1, queue: 1, rcvbuf: 1}.validate()
+
+	assert.ErrorContains(t, err, "-listener")
 }

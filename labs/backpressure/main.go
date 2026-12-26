@@ -1,8 +1,9 @@
 // Command backpressure measures where packets go when the gateway publisher
 // is slower than the feed, and when the gateway stops with packets queued.
 //
-// The lab runs a multicast.Listener and gateway.Run against a broker that
-// sleeps for every publish and records what it gets. A sender feeds the
+// The lab runs gateway.Run against a broker that sleeps for every publish and
+// records what it gets. It reads the socket with the multicast.Listener of the
+// gateway, or with one that waits for room in the queue. A sender feeds the
 // listener over a UDP unicast socket on 127.0.0.1. The kernel drops datagrams
 // from a full receive buffer the same way on a unicast and a multicast socket.
 // Each payload is seq=<n>, numbered from 1. The gateway forwards the bytes
@@ -37,6 +38,9 @@ const (
 	scenarioSlow = "slow"
 	scenarioStop = "stop"
 
+	listenerDrops = "drops"
+	listenerWaits = "waits"
+
 	// group is the only group of the lab. Its route is never used by the
 	// broker below.
 	group = "lab"
@@ -57,6 +61,7 @@ const (
 // options are the flags of one run.
 type options struct {
 	scenario  string
+	listener  string
 	rate      int
 	count     int
 	delay     time.Duration
@@ -84,6 +89,7 @@ type result struct {
 func main() {
 	var o options
 	flag.StringVar(&o.scenario, "scenario", scenarioSlow, "slow (send -count packets, then stop) or stop (stop after -stop-after while sending)")
+	flag.StringVar(&o.listener, "listener", listenerDrops, "what the listener does with a packet that finds the queue full: drops (the gateway) or waits")
 	flag.IntVar(&o.rate, "rate", 2000, "datagrams per second")
 	flag.IntVar(&o.count, "count", 10000, "datagrams to send, an upper bound in the stop scenario")
 	flag.DurationVar(&o.delay, "delay", time.Millisecond, "time the broker takes for each publish")
@@ -100,13 +106,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("op=backpressure_failed err=%v", err)
 	}
-	fmt.Println(r.line(o.scenario))
+	fmt.Println(r.line(o))
 }
 
 // validate rejects flags the run cannot use.
 func (o options) validate() error {
 	if o.scenario != scenarioSlow && o.scenario != scenarioStop {
 		return fmt.Errorf("-scenario %q: want %s or %s", o.scenario, scenarioSlow, scenarioStop)
+	}
+	if o.listener != listenerDrops && o.listener != listenerWaits {
+		return fmt.Errorf("-listener %q: want %s or %s", o.listener, listenerDrops, listenerWaits)
 	}
 	if o.rate <= 0 || o.count <= 0 || o.queue <= 0 || o.rcvbuf <= 0 {
 		return errors.New("-rate, -count, -queue and -rcvbuf must be positive")
@@ -136,7 +145,10 @@ func run(o options) (result, error) {
 		Routes:       map[string]gateway.Route{group: {Exchange: "lab", RoutingKey: "lab"}},
 	}
 	var reads readCounter
-	sources := []gateway.Source{multicast.NewListener(group, conn, readDeadline, &reads)}
+	var source gateway.Source = multicast.NewListener(group, conn, readDeadline, &reads)
+	if o.listener == listenerWaits {
+		source = &waitingListener{conn: conn, reads: &reads}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type outcome struct {
@@ -145,7 +157,7 @@ func run(o options) (result, error) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		stats, err := gateway.Run(ctx, b, cfg, sources)
+		stats, err := gateway.Run(ctx, b, cfg, []gateway.Source{source})
 		done <- outcome{stats, err}
 	}()
 
@@ -274,6 +286,41 @@ func (c *readCounter) Record(multicast.Packet) bool {
 	return true
 }
 
+// waitingListener reads like multicast.Listener and then waits until the queue
+// has room. It reads nothing in the meantime.
+type waitingListener struct {
+	conn  *net.UDPConn
+	reads *readCounter
+}
+
+func (l *waitingListener) Group() string { return group }
+
+// Dropped returns 0. The packets that get lost never reach the process.
+func (l *waitingListener) Dropped() uint64 { return 0 }
+
+func (l *waitingListener) Run(ctx context.Context, out chan<- multicast.Packet) error {
+	buf := make([]byte, 2048)
+	for ctx.Err() == nil {
+		if err := l.conn.SetReadDeadline(time.Now().Add(readDeadline)); err != nil {
+			return err
+		}
+		n, err := l.conn.Read(buf)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		p := multicast.Packet{Group: group, ReceivedAt: time.Now().UTC(), Data: bytes.Clone(buf[:n])}
+		l.reads.Record(p)
+		select {
+		case out <- p:
+		case <-ctx.Done():
+		}
+	}
+	return nil
+}
+
 // slowBroker sleeps for delay on every publish and records the sequence
 // number of each payload. Only the publisher goroutine of gateway.Run calls
 // Publish. seqs is read after Run has returned.
@@ -370,12 +417,12 @@ func held(r result) uint64 {
 }
 
 // line formats r as the result line of the lab.
-func (r result) line(scenario string) string {
+func (r result) line(o options) string {
 	kernel, even := "unknown", "unknown"
 	if r.kernelKnown {
 		kernel = strconv.FormatUint(r.kernelDropped, 10)
 		even = strconv.FormatBool(balanced(r))
 	}
-	return fmt.Sprintf("op=backpressure_result scenario=%s sent=%d read=%d published=%d unpublished=%d app_dropped=%d kernel_dropped=%s unread=%d held=%d gaps=%d balanced=%s stop_ms=%d",
-		scenario, r.sent, r.read, r.published, r.unpublished, r.appDropped, kernel, r.unread, held(r), r.gaps, even, r.stop.Milliseconds())
+	return fmt.Sprintf("op=backpressure_result scenario=%s listener=%s sent=%d read=%d published=%d unpublished=%d app_dropped=%d kernel_dropped=%s unread=%d held=%d gaps=%d balanced=%s stop_ms=%d",
+		o.scenario, o.listener, r.sent, r.read, r.published, r.unpublished, r.appDropped, kernel, r.unread, held(r), r.gaps, even, r.stop.Milliseconds())
 }
