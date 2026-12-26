@@ -5,7 +5,9 @@ package rmqlab
 import (
 	"fmt"
 	"log"
+	"net"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -25,20 +27,47 @@ func Dial() (*amqp.Connection, error) {
 // DialVhost loads .env when present, reads the RabbitMQ settings from the
 // environment and opens a connection to vhost.
 func DialVhost(vhost string) (*amqp.Connection, error) {
-	if err := godotenv.Load(); err != nil {
-		log.Printf("no .env file, using the process environment: %v", err)
-	}
-	env, err := config.LoadEnv()
+	env, err := loadEnv()
 	if err != nil {
 		return nil, err
 	}
-	uri, err := buildURL(env.RabbitMQHost, env.RabbitMQPort, env.RabbitMQUser, env.RabbitMQPassword, vhost)
+	return dial(env, env.RabbitMQHost, env.RabbitMQPort, vhost)
+}
+
+// ProxyBroker starts a Proxy in front of the broker of the environment. The
+// function it returns opens a connection to Vhost through the proxy.
+func ProxyBroker() (*Proxy, func() (*amqp.Connection, error), error) {
+	env, err := loadEnv()
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := NewProxy(net.JoinHostPort(env.RabbitMQHost, strconv.Itoa(env.RabbitMQPort)))
+	if err != nil {
+		return nil, nil, err
+	}
+	addr := p.listener.Addr().(*net.TCPAddr)
+	connect := func() (*amqp.Connection, error) {
+		return dial(env, addr.IP.String(), addr.Port, Vhost)
+	}
+	return p, connect, nil
+}
+
+func loadEnv() (*config.Env, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Printf("no .env file, using the process environment: %v", err)
+	}
+	return config.LoadEnv()
+}
+
+// dial opens a connection to vhost with the user and password of env.
+func dial(env *config.Env, host string, port int, vhost string) (*amqp.Connection, error) {
+	uri, err := buildURL(host, port, env.RabbitMQUser, env.RabbitMQPassword, vhost)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := amqp.Dial(uri)
 	if err != nil {
-		return nil, fmt.Errorf("dial %s:%d: %w", env.RabbitMQHost, env.RabbitMQPort, err)
+		return nil, fmt.Errorf("dial %s:%d: %w", host, port, err)
 	}
 	return conn, nil
 }
