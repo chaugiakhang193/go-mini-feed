@@ -154,7 +154,8 @@ func (cfg Config) amqpConfig(netDial func(network, addr string) (net.Conn, error
 	if cfg.Name != "" {
 		props.SetClientConnectionName(cfg.Name)
 	}
-	return amqp.Config{Properties: props, Dial: netDial}
+	auth := &plainAuth{PlainAuth: amqp.PlainAuth{Username: cfg.User, Password: cfg.Password}, props: props}
+	return amqp.Config{Properties: props, SASL: []amqp.Authentication{auth}, Dial: netDial}
 }
 
 // buildURL returns the AMQP URL for cfg.
@@ -336,14 +337,22 @@ func retry[T any](ctx context.Context, wait func(context.Context, time.Duration)
 	}
 }
 
-// refused reports whether err carries an AMQP code that a retry with the
-// same parameters cannot clear. These are access refused (403, also the code
-// of amqp.ErrCredentials and amqp.ErrVhost), not found (404), precondition
-// failed (406) and not allowed (530). The list follows the retry notes on
-// (*Error).Temporary in amqp091-go v1.15.0.
+// refused reports whether the broker gave an answer that a retry with the same
+// parameters cannot clear. It closes the connection or the channel with access
+// refused (403, a wrong password), not found (404), precondition failed (406)
+// or not allowed (530, a vhost that is missing or closed to the user). The
+// list follows the retry notes on (*Error).Temporary in amqp091-go v1.15.0.
+//
+// It can also offer no PLAIN in connection.start, which the library reports as
+// ErrSASL. The other errors of the library itself have Server unset and are no
+// refusal. ErrCredentials and ErrVhost have the code 403 and can mean a network
+// that broke during the handshake.
 func refused(err error) bool {
+	if errors.Is(err, amqp.ErrSASL) {
+		return true
+	}
 	var amqpErr *amqp.Error
-	if !errors.As(err, &amqpErr) {
+	if !errors.As(err, &amqpErr) || !amqpErr.Server {
 		return false
 	}
 	switch amqpErr.Code {

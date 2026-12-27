@@ -95,9 +95,15 @@ func open(ctx context.Context, cfg Config, uri string, netDial func(network, add
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	conn, err := amqp.DialConfig(uri, cfg.amqpConfig(netDial))
+	hs := &handshake{}
+	conn, err := amqp.DialConfig(uri, cfg.amqpConfig(hs.dial(netDial)))
 	if err != nil {
-		return fail(err)
+		// The library leaves the connection open when it ends the handshake
+		// itself, over a broker without PLAIN for example.
+		if hs.Conn != nil {
+			hs.Conn.Close()
+		}
+		return fail(hs.explain(err))
 	}
 	ch, err := conn.Channel()
 	if err != nil {

@@ -25,6 +25,8 @@ type method struct{ class, id int }
 // The methods a stall can hold.
 var (
 	startOk         = method{10, 11}
+	tuneOk          = method{10, 31}
+	connectionOpen  = method{10, 40}
 	channelOpen     = method{20, 10}
 	connectionClose = method{10, 50}
 	exchangeDeclare = method{40, 10}
@@ -44,6 +46,11 @@ type stallSpec struct {
 	refused method
 	// blocked answers basic.publish with connection.blocked.
 	blocked bool
+	// end sees every method first. When ends is true, the broker sends last and
+	// waits for the client to close. An empty last closes the connection at once.
+	end func(n int, m method) (last []byte, ends bool)
+	// noPlain offers only EXTERNAL on the connections after the first.
+	noPlain bool
 }
 
 // stallServer is a fake broker on 127.0.0.1. It answers the handshake,
@@ -125,7 +132,11 @@ func (s *stallServer) answer(conn net.Conn, n int) {
 	if _, err := io.ReadFull(conn, make([]byte, 8)); err != nil { // the protocol header
 		return
 	}
-	start := append([]byte{0, 9, 0, 0, 0, 0}, longstr("PLAIN")...) // version 0.9, no server properties
+	mechanisms := "PLAIN"
+	if s.spec.noPlain && n > 0 {
+		mechanisms = "EXTERNAL"
+	}
+	start := append([]byte{0, 9, 0, 0, 0, 0}, longstr(mechanisms)...) // version 0.9, no server properties
 	writeMethod(&out, conn, 0, method{10, 10}, append(start, longstr("en_US")...))
 	for {
 		f, err := readFrame(conn)
@@ -146,6 +157,15 @@ func (s *stallServer) answer(conn net.Conn, n int) {
 			<-s.freed
 			return
 		}
+		if s.spec.end != nil {
+			if last, ends := s.spec.end(n, f.method); ends {
+				if len(last) > 0 {
+					_, _ = conn.Write(last)
+					_, _ = io.Copy(io.Discard, conn)
+				}
+				return
+			}
+		}
 		if !s.reply(&out, conn, n, f) {
 			return
 		}
@@ -164,7 +184,7 @@ func (s *stallServer) reply(out *sync.Mutex, conn io.Writer, n int, f frame) boo
 	case startOk:
 		// connection.tune: channel-max 2047, frame-max 128 KiB, heartbeat 10 s
 		writeMethod(out, conn, 0, method{10, 30}, []byte{0x07, 0xFF, 0x00, 0x02, 0x00, 0x00, 0, 10})
-	case method{10, 40}: // connection.open
+	case connectionOpen:
 		writeMethod(out, conn, 0, method{10, 41}, shortstr(""))
 	case connectionClose:
 		writeMethod(out, conn, 0, method{10, 51}, nil)

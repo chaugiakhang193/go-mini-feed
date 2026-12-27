@@ -77,7 +77,7 @@ func confirmingClient(sessions ...*confirmingSession) (*Client, *fakeWait) {
 	rest := sessions[1:]
 	c.dial = func(context.Context) (*session, error) {
 		if len(rest) == 0 {
-			return nil, &amqp.Error{Code: amqp.AccessRefused, Reason: "no more sessions in this test"}
+			return nil, &amqp.Error{Code: amqp.AccessRefused, Reason: "no more sessions in this test", Server: true}
 		}
 		s := rest[0]
 		rest = rest[1:]
@@ -294,7 +294,7 @@ func TestPublishRetiresTheConfirmStreamAfterACanceledWrite(t *testing.T) {
 // again closes the next one.
 func TestSyncGivesUpAMessageTheBrokerRefusesTwice(t *testing.T) {
 	notFound := func(s *confirmingSession, _ int) {
-		s.lose(&amqp.Error{Code: amqp.NotFound, Reason: "NOT_FOUND - no exchange 'ex'"})
+		s.lose(&amqp.Error{Code: amqp.NotFound, Reason: "NOT_FOUND - no exchange 'ex'", Server: true})
 	}
 	third := confirming(ackAll)
 	c, _ := confirmingClient(confirming(notFound), confirming(notFound), third)

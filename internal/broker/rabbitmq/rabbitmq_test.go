@@ -317,7 +317,7 @@ func TestPublishReconnectsAndResendsAfterAClosedRedeclaration(t *testing.T) {
 
 func TestPublishGivesUpWhenTheBrokerRefusesTheRedeclaration(t *testing.T) {
 	first, refused := newSession(), newSession()
-	denied := &amqp.Error{Code: amqp.PreconditionFailed}
+	denied := &amqp.Error{Code: amqp.PreconditionFailed, Server: true}
 	first.ch.publishErr = amqp.ErrClosed
 	refused.ch.declareErr = denied
 	d := &fakeDialer{script: []dialStep{{sess: refused.session}}}
@@ -335,7 +335,7 @@ func TestPublishGivesUpWhenTheBrokerRefusesTheRedeclaration(t *testing.T) {
 
 func TestDeclareExchangeGivesUpWhenTheBrokerRefusesTheRedeclaration(t *testing.T) {
 	first, refused := newSession(), newSession()
-	denied := &amqp.Error{Code: amqp.PreconditionFailed}
+	denied := &amqp.Error{Code: amqp.PreconditionFailed, Server: true}
 	refused.ch.declareErr = denied
 	d := &fakeDialer{script: []dialStep{{sess: refused.session}}}
 	w := &fakeWait{}
@@ -354,14 +354,15 @@ func TestDeclareExchangeGivesUpWhenTheBrokerRefusesTheRedeclaration(t *testing.T
 func TestReconnectGivesUpOnRefusedCredentials(t *testing.T) {
 	first := newSession()
 	first.ch.publishErr = amqp.ErrClosed
-	// open wraps what the library returns.
-	d := &fakeDialer{script: []dialStep{{err: fmt.Errorf("dial localhost:5673: %w", amqp.ErrCredentials)}}}
+	denied := &amqp.Error{Code: amqp.AccessRefused, Reason: "ACCESS_REFUSED - Login was refused", Server: true}
+	// open wraps the connection.close of the broker.
+	d := &fakeDialer{script: []dialStep{{err: fmt.Errorf("dial localhost:5673: %w", denied)}}}
 	w := &fakeWait{}
 	c := clientWith(first, d, w)
 
 	err := c.Publish(context.Background(), testEnvelope)
 
-	assert.ErrorIs(t, err, amqp.ErrCredentials)
+	assert.ErrorIs(t, err, denied)
 	assert.Equal(t, 1, d.calls)
 	assert.Equal(t, []time.Duration{ms(200)}, w.waits)
 }
@@ -376,8 +377,12 @@ func TestRefusedTellsWhichCodesARetryCannotClear(t *testing.T) {
 		amqp.ResourceLocked:     false,
 		amqp.InternalError:      false,
 	} {
-		assert.Equal(t, want, refused(&amqp.Error{Code: code}), "code %d", code)
+		assert.Equal(t, want, refused(&amqp.Error{Code: code, Server: true}), "code %d", code)
 	}
+	for _, err := range []error{amqp.ErrCredentials, amqp.ErrVhost} {
+		assert.False(t, refused(err), "%v can mean a lost connection", err)
+	}
+	assert.True(t, refused(fmt.Errorf("dial localhost:5673: %w", amqp.ErrSASL)), "the broker offers no PLAIN")
 	assert.False(t, refused(errors.New("connection refused")), "no AMQP error")
 }
 
