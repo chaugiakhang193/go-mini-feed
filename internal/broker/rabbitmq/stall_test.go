@@ -464,17 +464,21 @@ func TestCancelUnblocksTheSetupOfAConnection(t *testing.T) {
 	}
 }
 
-func TestDialClosesTheConnectionWhenConfirmsAreRefused(t *testing.T) {
-	srv := newStallServer(t, stallSpec{held: -1, refused: confirmSelect})
-	cfg := srv.config()
-	cfg.Confirm = true
+func TestDialClosesTheConnectionWhenTheSetupIsRefused(t *testing.T) {
+	for name, refused := range map[string]method{"channel_open": channelOpen, "confirm_select": confirmSelect} {
+		t.Run(name, func(t *testing.T) {
+			srv := newStallServer(t, stallSpec{held: -1, refused: refused})
+			cfg := srv.config()
+			cfg.Confirm = true
 
-	_, err := Dial(context.Background(), cfg)
+			_, err := Dial(context.Background(), cfg)
 
-	var refusal *amqp.Error
-	require.ErrorAs(t, err, &refusal)
-	assert.Equal(t, amqp.PreconditionFailed, refusal.Code)
-	srv.waitUntilEnded(t)
+			var refusal *amqp.Error
+			require.ErrorAs(t, err, &refusal)
+			assert.Equal(t, amqp.PreconditionFailed, refusal.Code)
+			srv.waitUntilEnded(t)
+		})
+	}
 }
 
 // A queue that exists with other arguments is refused every time.
@@ -527,6 +531,7 @@ func TestCancelDuringTheTCPConnect(t *testing.T) {
 	defer cancel()
 	clientEnd, brokerEnd := net.Pipe()
 	defer brokerEnd.Close()
+	require.NoError(t, brokerEnd.SetDeadline(time.Now().Add(10*time.Second)))
 	dialing := make(chan struct{})
 	netDial := func(string, string) (net.Conn, error) {
 		close(dialing)
@@ -542,6 +547,9 @@ func TestCancelDuringTheTCPConnect(t *testing.T) {
 	<-dialing
 
 	assertUnblocked(t, done, cancel, func() { _ = brokerEnd.Close() })
+
+	_, err := brokerEnd.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, io.EOF)
 }
 
 // Closing the raw connection takes 100 ms. stop returns only after that.

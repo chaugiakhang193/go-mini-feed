@@ -56,20 +56,25 @@ func (l *link) track(ctx context.Context, netDial func(network, addr string) (ne
 }
 
 // dialTCP opens the TCP connection. A nil netDial opens it the way the
-// library does on its own. The connect is bounded by dialTimeout, and the
-// socket gets a deadline of dialTimeout for the handshake. The library
-// clears that deadline once the handshake is done. Unlike the library, the
-// connect follows ctx.
+// library does on its own, with dialTimeout as the bound of the connect and
+// of the handshake. Unlike the library, the connect follows ctx.
 func dialTCP(ctx context.Context, network, addr string, netDial func(network, addr string) (net.Conn, error)) (net.Conn, error) {
 	if netDial != nil {
 		return netDial(network, addr)
 	}
-	dialer := net.Dialer{Timeout: dialTimeout}
+	return dialWithin(ctx, network, addr, dialTimeout)
+}
+
+// dialWithin opens a TCP connection and gives up after timeout. The socket gets
+// a deadline of timeout for the handshake, which the library clears once the
+// handshake is done.
+func dialWithin(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	if err := conn.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		conn.Close()
 		return nil, err
 	}

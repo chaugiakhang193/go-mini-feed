@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -14,10 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The accept queue of the broker is full, so the TCP connect does not
-// complete. Only the context ends it.
-func TestCancelUnblocksTheTCPConnect(t *testing.T) {
-	t.Parallel()
+// fullAcceptQueue returns a local port whose accept queue is full. A TCP
+// connect to it does not complete.
+func fullAcceptQueue(t *testing.T) int {
+	t.Helper()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = syscall.Close(fd) })
@@ -32,7 +33,13 @@ func TestCancelUnblocksTheTCPConnect(t *testing.T) {
 			t.Cleanup(func() { _ = conn.Close() })
 		}
 	}
+	return port
+}
 
+// Only the context ends the TCP connect.
+func TestCancelUnblocksTheTCPConnect(t *testing.T) {
+	t.Parallel()
+	port := fullAcceptQueue(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -51,4 +58,18 @@ func TestCancelUnblocksTheTCPConnect(t *testing.T) {
 	case <-time.After(6 * time.Second):
 		t.Fatal("Dial is still blocked 5.5 s after the cancel")
 	}
+}
+
+func TestDialWithinBoundsTheTCPConnect(t *testing.T) {
+	t.Parallel()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(fullAcceptQueue(t)))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := dialWithin(ctx, "tcp", addr, 100*time.Millisecond)
+
+	var failure net.Error
+	require.ErrorAs(t, err, &failure)
+	assert.True(t, failure.Timeout())
+	assert.NoError(t, ctx.Err(), "the connect waited for its context")
 }
