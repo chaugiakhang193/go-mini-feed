@@ -272,6 +272,22 @@ func TestSyncGivesUpAMessageTheBrokerRefusesTwice(t *testing.T) {
 	assert.Equal(t, []string{"m2"}, third.bodies())
 }
 
+// Only a refusal counts toward giving up. The message is sent on every new
+// connection until the broker confirms it.
+func TestSyncKeepsAMessageAcrossLostConnections(t *testing.T) {
+	lost := func(s *confirmingSession, _ int) { s.lose(nil) }
+	forced := func(s *confirmingSession, _ int) {
+		s.lose(&amqp.Error{Code: amqp.ConnectionForced, Reason: "broker forced connection closure"})
+	}
+	last := confirming(ackAll)
+	c, _ := confirmingClient(confirming(lost), confirming(forced), confirming(lost), last)
+	publishAll(t, c, "m1")
+
+	require.NoError(t, c.Sync(context.Background()))
+
+	assert.Equal(t, []string{"m1"}, last.bodies())
+}
+
 func TestSyncReopensALostConnectionWithNothingUnconfirmed(t *testing.T) {
 	first, second := confirming(ackAll), confirming(ackAll)
 	c, _ := confirmingClient(first, second)
@@ -327,4 +343,15 @@ func TestSyncWithoutConfirmsHasNothingToWaitFor(t *testing.T) {
 	assert.NoError(t, c.Sync(context.Background()))
 	require.NoError(t, c.Close())
 	assert.ErrorIs(t, c.Sync(context.Background()), amqp.ErrClosed)
+}
+
+func TestReceiptsHaveRoomForEveryUnconfirmedMessage(t *testing.T) {
+	cfg := newStallServer(t, stallSpec{held: 1}).config()
+	cfg.Confirm = true
+	c, err := Dial(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	assert.Equal(t, maxUnconfirmed, cap(c.sess.confirms))
+	assert.Equal(t, maxUnconfirmed, cap(c.sess.returns))
 }

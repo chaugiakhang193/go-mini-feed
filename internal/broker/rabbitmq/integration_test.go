@@ -338,3 +338,31 @@ func TestIntegrationMandatoryCountsMessagesWithoutAQueue(t *testing.T) {
 	require.True(t, ok, "a confirmed message is in the queue")
 	assert.Equal(t, amqp.Persistent, msg.DeliveryMode)
 }
+
+// The first message is written to disk, and returns of the messages behind it
+// arrive before its confirm. The library reads no confirm while a return
+// finds no room.
+func TestIntegrationSyncTakesAReturnForEveryUnconfirmedMessage(t *testing.T) {
+	cfg := requireBroker(t)
+	cfg.Confirm, cfg.Mandatory = true, true
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.NoError(t, client.DeclareExchange(ctx, "it_returns"))
+	ch := openQueue(t, cfg, "it_returns", "it_returns_q")
+	require.NoError(t, ch.QueueBind("it_returns_q", "all", "it_returns", false, nil))
+	require.NoError(t, ch.QueueUnbind("it_returns_q", "#", "it_returns", nil))
+	publish := func(key string) {
+		require.NoError(t, client.Publish(ctx, broker.Envelope{Exchange: "it_returns", RoutingKey: key, Body: []byte("m")}))
+	}
+	publish("all")
+	for range maxUnconfirmed - 1 {
+		publish("unbound")
+	}
+
+	require.NoError(t, client.Sync(ctx))
+
+	assert.Equal(t, uint64(maxUnconfirmed-1), client.Returned())
+}

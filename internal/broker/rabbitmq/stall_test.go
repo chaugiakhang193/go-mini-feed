@@ -28,6 +28,7 @@ var (
 	connectionClose = method{10, 50}
 	exchangeDeclare = method{40, 10}
 	basicPublish    = method{60, 40}
+	confirmSelect   = method{85, 10}
 )
 
 // stallSpec says how the fake broker stalls.
@@ -39,9 +40,9 @@ type stallSpec struct {
 }
 
 // stallServer is a fake broker on 127.0.0.1. It answers the handshake,
-// channel.open, exchange.declare and connection.close. The held connection
-// gets no answer and is not read until the test releases it. Then it is
-// closed.
+// channel.open, exchange.declare, confirm.select and connection.close. It
+// sends no confirms. The held connection gets no answer and is not read until
+// the test releases it. Then it is closed.
 type stallServer struct {
 	ln      net.Listener
 	spec    stallSpec
@@ -143,6 +144,8 @@ func (s *stallServer) reply(out *sync.Mutex, conn io.Writer, n int, f frame) boo
 		writeMethod(out, conn, f.channel, method{20, 11}, longstr(""))
 	case exchangeDeclare:
 		writeMethod(out, conn, f.channel, method{40, 11}, nil)
+	case confirmSelect:
+		writeMethod(out, conn, f.channel, method{85, 11}, nil)
 	case basicPublish:
 		// basic.publish has no reply. The first connection fails on it.
 		if n > 0 {
@@ -349,6 +352,28 @@ func TestCancelUnblocksDeclareExchange(t *testing.T) {
 	srv.waitUntilHeld(t)
 
 	assertUnblocked(t, done, cancel, srv.release)
+}
+
+// The connection breaks with a message unconfirmed, and the next one gets no
+// answer to channel.open.
+func TestCancelUnblocksSync(t *testing.T) {
+	t.Parallel()
+	srv := newStallServer(t, stallSpec{held: 1, at: channelOpen, drop: true, beats: true})
+	cfg := srv.config()
+	cfg.Confirm = true
+	c, err := Dial(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Publish(context.Background(), broker.Envelope{Exchange: "ex", RoutingKey: "k", Body: []byte("m1")}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Sync(ctx) }()
+	srv.waitUntilHeld(t)
+
+	assertUnblocked(t, done, cancel, srv.release)
+
+	assert.Len(t, c.unconfirmed, 1, "the message waits for the next Sync")
 }
 
 // connection.start-ok gets no connection.tune.
