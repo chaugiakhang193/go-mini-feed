@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,6 +290,127 @@ func TestAFailedWriteDoesNotUndoANewerSave(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, want.Definition, got.Definition)
 	assert.Equal(t, want.Day, got.Day)
+}
+
+// The definition goes first, and a failed write of the day repeats the day
+// alone.
+func TestAFailedWriteOfTheDayIsRepeated(t *testing.T) {
+	server := miniredis.RunT(t)
+	cfg := Config{Addr: server.Addr()}
+	s := &Store{definitions: newClient(cfg, 1), days: newClient(cfg, 2), pending: newBatch()}
+	t.Cleanup(func() {
+		_ = s.definitions.Close()
+		_ = s.days.Close()
+	})
+	var writes []string
+	server.Server().SetPreHook(func(c *miniserver.Peer, command string, args ...string) bool {
+		if command != "SET" {
+			return false
+		}
+		if !strings.Contains(args[1], "defined_at") {
+			writes = append(writes, "definition")
+			return false
+		}
+		writes = append(writes, "day")
+		if len(writes) == 2 {
+			c.WriteError("LOADING")
+			return true
+		}
+		return false
+	})
+	save(s, record(25000))
+
+	require.ErrorContains(t, s.write(context.Background()), "LOADING")
+	require.NoError(t, s.write(context.Background()))
+
+	assert.Equal(t, []string{"definition", "day", "day"}, writes)
+	got, ok, err := s.load(key)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, record(25000), got)
+}
+
+// A record without its day would replace the totals in Redis with the next
+// SaveDay. Each read is sent once.
+func TestLoadFailsWithoutTheDay(t *testing.T) {
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	save(first, record(25000))
+	require.NoError(t, first.Close())
+	var gets atomic.Int32
+	server.Server().SetPreHook(func(c *miniserver.Peer, command string, _ ...string) bool {
+		if command != "GET" || gets.Add(1) == 1 {
+			return false
+		}
+		c.WriteError("LOADING Redis is loading the dataset in memory")
+		return true
+	})
+
+	got, ok, err := open(t, server.Addr()).load(key)
+
+	assert.ErrorContains(t, err, "LOADING")
+	assert.False(t, ok)
+	assert.Empty(t, got)
+	assert.Equal(t, int32(2), gets.Load())
+}
+
+// The writer is in the middle of an older state when Close is called. The
+// server gets the last state after it.
+func TestCloseWaitsForTheWriter(t *testing.T) {
+	server := miniredis.RunT(t)
+	s := open(t, server.Addr())
+	last := record(25100)
+	last.Definition.SentAt = sentAt.Add(24 * time.Hour)
+	arrived := make(chan struct{})
+	var writes atomic.Int32
+	var written atomic.Bool
+	server.Server().SetPreHook(func(_ *miniserver.Peer, command string, _ ...string) bool {
+		if command == "SET" && writes.Add(1) == 1 {
+			close(arrived)
+			time.Sleep(callTimeout / 2)
+			written.Store(true)
+		}
+		return false
+	})
+	save(s, record(25000))
+	<-arrived
+	save(s, last)
+
+	require.NoError(t, s.Close())
+
+	assert.True(t, written.Load(), "Close returned while the writer was busy")
+	server.Server().SetPreHook(nil)
+	got, ok, err := open(t, server.Addr()).load(key)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, last, got)
+}
+
+func TestCloseReportsAFailedWrite(t *testing.T) {
+	server := miniredis.RunT(t)
+	s := open(t, server.Addr())
+	server.Close()
+	save(s, record(25000))
+
+	assert.ErrorContains(t, s.Close(), "write 1 records to db 1")
+}
+
+// Each answer comes in time, and both together take longer than callTimeout.
+func TestLoadLimitsBothReadsTogether(t *testing.T) {
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	save(first, record(25000))
+	require.NoError(t, first.Close())
+	server.Server().SetPreHook(func(_ *miniserver.Peer, command string, _ ...string) bool {
+		if command == "GET" {
+			time.Sleep(callTimeout * 3 / 5)
+		}
+		return false
+	})
+
+	_, _, err := open(t, server.Addr()).load(key)
+
+	assert.Error(t, err)
 }
 
 // A Load must not hold a partition when the server takes the connection and
