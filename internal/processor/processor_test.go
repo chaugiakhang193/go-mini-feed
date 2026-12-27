@@ -22,6 +22,7 @@ import (
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
+	"github.com/chaugiakhang193/go-mini-feed/internal/partition"
 )
 
 func TestMain(m *testing.M) {
@@ -563,6 +564,67 @@ func TestRunStopsWhenAnOutputIsRefused(t *testing.T) {
 	checkSum(t, stats)
 	assert.Equal(t, uint64(2), stats.Unsettled)
 	assert.Empty(t, a.list, "the messages stay in the queue")
+}
+
+// refuseOnce refuses the first publish and takes the ones after it.
+type refuseOnce struct {
+	*output
+	refusal error
+}
+
+func (o *refuseOnce) Publish(ctx context.Context, e broker.Envelope) error {
+	if err := o.refusal; err != nil {
+		o.refusal = nil
+		return err
+	}
+	return o.output.Publish(ctx, e)
+}
+
+// A message that overtakes a refused one breaks the order of its instrument.
+func TestRunPublishesNothingAfterARefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &answers{}
+		refused := errors.New("access refused")
+		cfg := handleX(func(msg fix.Message) (Result, error) {
+			seq, _ := msg.Get(fix.TagMsgSeqNum)
+			return Result{Outputs: []broker.Envelope{{Body: []byte(seq)}, {Body: []byte(seq)}}}, nil
+		})
+		src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+			deliver(tick(t, "XX01", 1, a))
+			synctest.Wait()
+			deliver(tick(t, "XX01", 2, a))
+			return nil
+		})
+
+		stats, err := runOnce(t.Context(), src, &refuseOnce{output: &output{log: a}, refusal: refused}, cfg)
+
+		assert.ErrorIs(t, err, refused)
+		assert.Empty(t, a.list)
+		assert.Equal(t, uint64(2), stats.Unsettled)
+	})
+}
+
+// Every partition has handlers of its own, and they share no state with those
+// of another partition.
+func TestRunUsesTheHandlersOfThePartition(t *testing.T) {
+	cfg := config()
+	cfg.NewHandlers = func(i int) map[string]Handler {
+		return map[string]Handler{"X": func(fix.Message) (Result, error) {
+			return Result{Dropped: strconv.Itoa(i)}, nil
+		}}
+	}
+	q, want := &queue{}, map[string]uint64{}
+	for i := range 15 {
+		id := fmt.Sprintf("XX%02d", i)
+		q.messages = append(q.messages, tick(t, id, 1, &answers{}))
+		want[strconv.Itoa(partition.Index([]byte(id), cfg.Partitions))]++
+	}
+
+	stats, err := runUntilSent(t, q, cfg)
+
+	require.NoError(t, err)
+	require.Len(t, want, cfg.Partitions, "the instruments cover every partition")
+	assert.Equal(t, want, stats.Dropped)
 }
 
 // Without a confirm the messages may be lost, and they stay in the queue.

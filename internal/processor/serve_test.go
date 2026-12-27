@@ -108,6 +108,27 @@ func TestServeReturnsWhenTheRedialIsRefused(t *testing.T) {
 	assert.Equal(t, []string{"close first"}, a.list)
 }
 
+func TestServeDoesNotRedialAfterTheContextHasEnded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	lost := errors.New("connection lost")
+	src := sourceFunc(func(context.Context, func(broker.Message)) error {
+		cancel()
+		return lost
+	})
+	redials := 0
+
+	err := New(config()).Serve(ctx, struct {
+		Source
+		closer
+	}{src, closer{func() error { return nil }}}, func(context.Context) (Connection, error) {
+		redials++
+		return nil, ctx.Err()
+	}, &output{log: &answers{}})
+
+	assert.ErrorIs(t, err, lost)
+	assert.Zero(t, redials)
+}
+
 func TestServeStopsDuringTheRedial(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
