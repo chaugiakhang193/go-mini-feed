@@ -273,6 +273,31 @@ func TestTradesAccumulate(t *testing.T) {
 	assert.Equal(t, int64(24900), one[feed.Quote](t, last, err, "quotes").LastPrice)
 }
 
+// The total before a trade is the one the exchange announced. Adding up the
+// trades would hide the ones that got lost.
+func TestPrevCumVolumeCountsLostTrades(t *testing.T) {
+	tr := defined(t)
+	refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000})
+	refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 900, TotalValue: 22_500_000})
+
+	got := refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 1000, TotalValue: 25_000_000})
+
+	require.NotNil(t, got.PrevCumVolume)
+	assert.Equal(t, int64(900), *got.PrevCumVolume)
+}
+
+// The packets announce no high and no low.
+func TestTradesMoveTheHighAndTheLow(t *testing.T) {
+	tr := defined(t)
+	refreshTrade(t, tr, sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000})
+	refreshTrade(t, tr, sim.Fill{Price: 25100, Size: 100, TotalVolume: 200, TotalValue: 5_010_000})
+
+	got := refreshTrade(t, tr, sim.Fill{Price: 24900, Size: 100, TotalVolume: 300, TotalValue: 7_500_000})
+
+	assert.Equal(t, int64(25100), got.High)
+	assert.Equal(t, int64(24900), got.Low)
+}
+
 func TestDefinitionStartsANewDay(t *testing.T) {
 	tr := defined(t)
 	_, err := tr.Refresh(orderBook(t, 2, bids, asks))
@@ -447,6 +472,17 @@ func TestANewTrackerContinuesFromTheStore(t *testing.T) {
 	assert.Equal(t, int64(100), *got.PrevCumVolume)
 	assert.Equal(t, [3]int64{25000, 25000, 24950}, [3]int64{got.Open, got.High, got.Low})
 	assert.Equal(t, 2, store.loads, "one per tracker, the rest comes from memory")
+}
+
+// The processor stops right after a book.
+func TestANewTrackerKnowsTheLastBook(t *testing.T) {
+	store := newMemory()
+	_, err := definedIn(t, store).Refresh(orderBook(t, 2, bids, asks))
+	require.NoError(t, err)
+
+	got := refreshTrade(t, NewTracker(topics, store), sim.Fill{Price: 24950, Size: 100, TotalVolume: 100, TotalValue: 2_495_000})
+
+	assert.Equal(t, feed.SideSell, got.Side)
 }
 
 func TestLookupsOfAnUnknownInstrumentAreSpacedOut(t *testing.T) {

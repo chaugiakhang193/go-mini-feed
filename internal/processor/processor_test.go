@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -431,6 +432,95 @@ func TestRunConfirmsInBatches(t *testing.T) {
 		}
 	}
 	assert.Less(t, syncs, 100)
+}
+
+// The messages of one instrument that share a confirm are published in queue
+// order. The broker takes 100 ms for its confirms, and messages 2 to 20
+// queue up behind the first.
+func TestRunPublishesABatchInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &answers{}
+		cfg := handleX(func(msg fix.Message) (Result, error) {
+			seq, _ := msg.Get(fix.TagMsgSeqNum)
+			return Result{Outputs: []broker.Envelope{{Body: []byte(seq)}}}, nil
+		})
+		src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+			for seq := 1; seq <= 20; seq++ {
+				deliver(tick(t, "XX01", seq, a))
+				synctest.Wait()
+			}
+			return nil
+		})
+
+		_, err := runOnce(t.Context(), src, &output{log: a, syncDelay: 100 * time.Millisecond}, cfg)
+
+		require.NoError(t, err)
+		want := []string{"publish 1", "sync ", "ack XX01#1"}
+		for seq := 2; seq <= 20; seq++ {
+			want = append(want, fmt.Sprintf("publish %d", seq))
+		}
+		want = append(want, "sync ")
+		for seq := 2; seq <= 20; seq++ {
+			want = append(want, fmt.Sprintf("ack XX01#%d", seq))
+		}
+		assert.Equal(t, want, a.list)
+	})
+}
+
+// A stop is not an error, even when the broker is silent for the whole drain.
+// Message 1 waits for its confirm, and messages 2 and 3 form the next batch.
+func TestRunLeavesUnconfirmedMessagesAfterTheDrainTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &answers{}
+		cfg := handleX(func(fix.Message) (Result, error) {
+			return Result{Outputs: []broker.Envelope{{Body: []byte("x")}}}, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		src := sourceFunc(func(_ context.Context, deliver func(broker.Message)) error {
+			for seq := 1; seq <= 3; seq++ {
+				deliver(tick(t, "XX01", seq, a))
+				synctest.Wait()
+			}
+			cancel()
+			return nil
+		})
+
+		stats, err := runOnce(ctx, src, &output{log: a, syncDelay: 2 * cfg.DrainTimeout}, cfg)
+
+		require.NoError(t, err)
+		checkSum(t, stats)
+		assert.Equal(t, uint64(3), stats.Unsettled)
+		assert.Zero(t, stats.Published)
+		assert.Equal(t, []string{"publish x"}, a.list)
+	})
+}
+
+// Sync opens a lost connection again. An output without messages calls it
+// every second.
+func TestRunChecksAnIdleOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &answers{}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*idleSync+idleSync/2)
+		defer cancel()
+
+		_, err := runOnce(ctx, &queue{}, &output{log: a}, config())
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"sync ", "sync ", "sync "}, a.list)
+	})
+}
+
+func TestRunStopsWhenAnIdleOutputIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		refused := errors.New("access refused")
+
+		_, err := runOnce(ctx, &queue{}, &output{log: &answers{}, syncErr: refused}, config())
+
+		assert.ErrorIs(t, err, refused)
+		assert.NoError(t, ctx.Err(), "Run waited for its context")
+	})
 }
 
 // The outputs of all partitions go through one broker that has no lock.

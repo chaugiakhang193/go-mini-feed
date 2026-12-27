@@ -35,6 +35,8 @@ type fakeBroker struct {
 	published  []broker.Envelope
 	declareErr error
 	publishErr error
+	// refused is the body of the one envelope Publish returns an error for.
+	refused string
 	// syncs lists how many envelopes had been published at each Sync.
 	syncs   []int
 	syncErr error
@@ -90,6 +92,9 @@ func (f *fakeBroker) Publish(ctx context.Context, e broker.Envelope) error {
 	}
 	if f.publishErr != nil {
 		return f.publishErr
+	}
+	if f.refused != "" && string(e.Body) == f.refused {
+		return errors.New("broker refused " + f.refused)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -378,6 +383,56 @@ func TestRunCountsAnUnconfirmedBatchAsUnpublished(t *testing.T) {
 	assert.Equal(t, uint64(3), res.stats.Unpublished)
 }
 
+// The packets around a refused one are still confirmed. Every packet is
+// either published or unpublished.
+func TestRunSyncsABatchWithARefusedPacket(t *testing.T) {
+	b := newFakeBroker()
+	b.release = make(chan struct{})
+	b.refused = "a-0001"
+	a := &fakeSource{group: "a", packets: packets("a", "a", 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startRun(ctx, b, config(map[string]Route{"a": {"ex", "k"}}), a)
+	waitBlocked(t, b)
+	waitSent(t, a, len(a.packets))
+
+	cancel()
+	close(b.release)
+	res := finish(t, done)
+
+	require.NoError(t, res.err)
+	assert.Equal(t, uint64(4), res.stats.Packets["a"])
+	assert.Equal(t, uint64(3), res.stats.Published)
+	assert.Equal(t, uint64(1), res.stats.Unpublished)
+	assert.Equal(t, []int{3}, b.syncs)
+}
+
+// lateSource sends its packet after the stop has begun.
+type lateSource struct {
+	fakeSource
+	delay time.Duration
+}
+
+func (s *lateSource) Run(ctx context.Context, out chan<- multicast.Packet) error {
+	<-ctx.Done()
+	time.Sleep(s.delay)
+	out <- s.packets[0]
+	return nil
+}
+
+// A source may have read a packet when the stop begins. The queue stays open
+// until the source has returned.
+func TestRunPublishesThePacketOfAStoppingSource(t *testing.T) {
+	b := newFakeBroker()
+	s := &lateSource{fakeSource{group: "a", packets: packets("a", "a", 1)}, 50 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res := finish(t, startRun(ctx, b, config(map[string]Route{"a": {"ex", "k"}}), s))
+
+	require.NoError(t, res.err)
+	assert.Equal(t, uint64(1), res.stats.Published)
+}
+
 // The counts can be read while the publisher waits for the broker.
 func TestMeterShowsARunningGateway(t *testing.T) {
 	b := newFakeBroker()
@@ -459,6 +514,17 @@ func TestRunStopsEverySourceWhenOneFails(t *testing.T) {
 
 	require.ErrorIs(t, res.err, boom)
 	assert.True(t, healthy.hasStopped())
+}
+
+func TestRunReturnsTheErrorOfEverySource(t *testing.T) {
+	first, second := errors.New("socket a failed"), errors.New("socket b failed")
+	routes := map[string]Route{"a": {"ex", "k"}, "b": {"ex", "k"}}
+
+	res := finish(t, startRun(context.Background(), newFakeBroker(), config(routes),
+		&fakeSource{group: "a", err: first}, &fakeSource{group: "b", err: second}))
+
+	assert.ErrorIs(t, res.err, first)
+	assert.ErrorIs(t, res.err, second)
 }
 
 func TestRunCountsGroupsWithoutPackets(t *testing.T) {
