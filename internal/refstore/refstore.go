@@ -236,6 +236,11 @@ func (s *Store) writeLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		// A select with both cases ready picks one at random. The ticker is ready
+		// again after a write longer than writeInterval.
+		if ctx.Err() != nil {
+			return
+		}
 		// A write that has begun is finished, also when ctx ends.
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
 		err := s.write(writeCtx)

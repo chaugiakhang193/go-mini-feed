@@ -10,10 +10,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	miniserver "github.com/alicebob/miniredis/v2/server"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -384,6 +386,41 @@ func TestCloseWaitsForTheWriter(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, last, got)
+}
+
+// silent is a Redis server that takes commands and never answers.
+type silent struct{}
+
+func (silent) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (silent) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+
+func (silent) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, _ []redis.Cmder) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+}
+
+// Close finds the writer in the middle of a write and the ticker of the writer
+// ready again. It waits for that write and makes one of its own. A writer that
+// leaves the choice to select passes a single round half of the time.
+func TestCloseDoesNotWaitForAnotherWrite(t *testing.T) {
+	for range 20 {
+		synctest.Test(t, func(t *testing.T) {
+			// The library looks up a host name when it creates a client. An
+			// address needs no lookup.
+			s := Open(Config{Addr: "192.0.2.1:6379", DefinitionDB: 1, DayDB: 2})
+			s.definitions.AddHook(silent{})
+			save(s, record(25000))
+			time.Sleep(writeInterval + callTimeout/2)
+
+			start := time.Now()
+			err := s.Close()
+
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, callTimeout/2+callTimeout, time.Since(start))
+		})
+	}
 }
 
 func TestCloseReportsAFailedWrite(t *testing.T) {
