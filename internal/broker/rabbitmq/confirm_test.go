@@ -169,6 +169,43 @@ func TestSyncResendsTheUnconfirmedMessagesInOrder(t *testing.T) {
 	assert.Empty(t, c.unconfirmed)
 }
 
+// An exchange can be gone after a reconnection. A message to a missing exchange
+// closes the channel.
+func TestSyncDeclaresTheExchangesBeforeItResends(t *testing.T) {
+	first, second := confirming(func(*confirmingSession, int) {}), confirming(nil)
+	declared := 0
+	second.ch.onPublish = func() {
+		declared = len(second.ch.declares)
+		second.ack(0)
+	}
+	c, _ := confirmingClient(first, second)
+	require.NoError(t, c.DeclareExchange(context.Background(), "ex"))
+	publishAll(t, c, "m1")
+	first.lose(nil)
+
+	require.NoError(t, c.Sync(context.Background()))
+
+	assert.Equal(t, []string{"m1"}, second.bodies())
+	assert.Equal(t, 1, declared, "exchanges declared when m1 was sent again")
+}
+
+// The second connection breaks while the messages are sent again. The third
+// gets all of them.
+func TestSyncStartsOverWhenAResendFails(t *testing.T) {
+	first, second, third := confirming(func(*confirmingSession, int) {}), confirming(func(*confirmingSession, int) {}), confirming(ackAll)
+	second.ch.publishErr = amqp.ErrClosed
+	c, _ := confirmingClient(first, second, third)
+	publishAll(t, c, "m1", "m2")
+	first.lose(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	require.NoError(t, c.Sync(ctx))
+
+	assert.Equal(t, 1, second.conn.closes, "the connection whose resend failed is closed")
+	assert.Equal(t, []string{"m1", "m2"}, third.bodies())
+}
+
 func TestSyncResendsAMessageTheBrokerCouldNotStore(t *testing.T) {
 	first := confirming(func(s *confirmingSession, n int) {
 		if n == 2 {

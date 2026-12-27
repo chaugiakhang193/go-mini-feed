@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -353,7 +354,8 @@ func TestDeclareExchangeGivesUpWhenTheBrokerRefusesTheRedeclaration(t *testing.T
 func TestReconnectGivesUpOnRefusedCredentials(t *testing.T) {
 	first := newSession()
 	first.ch.publishErr = amqp.ErrClosed
-	d := &fakeDialer{script: []dialStep{{err: amqp.ErrCredentials}}}
+	// open wraps what the library returns.
+	d := &fakeDialer{script: []dialStep{{err: fmt.Errorf("dial localhost:5673: %w", amqp.ErrCredentials)}}}
 	w := &fakeWait{}
 	c := clientWith(first, d, w)
 
@@ -362,6 +364,21 @@ func TestReconnectGivesUpOnRefusedCredentials(t *testing.T) {
 	assert.ErrorIs(t, err, amqp.ErrCredentials)
 	assert.Equal(t, 1, d.calls)
 	assert.Equal(t, []time.Duration{ms(200)}, w.waits)
+}
+
+func TestRefusedTellsWhichCodesARetryCannotClear(t *testing.T) {
+	for code, want := range map[int]bool{
+		amqp.AccessRefused:      true,
+		amqp.NotFound:           true,
+		amqp.PreconditionFailed: true,
+		amqp.NotAllowed:         true,
+		amqp.ConnectionForced:   false,
+		amqp.ResourceLocked:     false,
+		amqp.InternalError:      false,
+	} {
+		assert.Equal(t, want, refused(&amqp.Error{Code: code}), "code %d", code)
+	}
+	assert.False(t, refused(errors.New("connection refused")), "no AMQP error")
 }
 
 func TestPublishReconnectsAfterAnyPublishError(t *testing.T) {
@@ -470,6 +487,18 @@ func TestPublishWithAnEndedContextKeepsTheConnection(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, int32(0), raw.closes.Load(), "the connection stays open")
 	assert.Empty(t, ch.publishes)
+}
+
+func TestHealthReportsAnOutageAfterACancelledReconnect(t *testing.T) {
+	first := newSession()
+	c := clientWith(first, &fakeDialer{}, &fakeWait{cancelAt: 1})
+	c.use(first.session)
+	require.NoError(t, c.Health())
+	first.ch.publishErr = amqp.ErrClosed
+
+	require.ErrorIs(t, c.Publish(context.Background(), testEnvelope), context.Canceled)
+
+	assert.Error(t, c.Health())
 }
 
 func TestPublishReconnectsAgainAfterACancelledReconnect(t *testing.T) {

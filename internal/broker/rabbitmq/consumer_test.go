@@ -3,7 +3,10 @@ package rabbitmq
 import (
 	"context"
 	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -19,16 +22,28 @@ type fakeInbox struct {
 	consumeErr error
 	autoAck    bool
 	cancelled  []string
+	cancelErr  error
+	// onConsume and onCancel run before the call returns.
+	onConsume, onCancel func()
 }
 
 func (f *fakeInbox) Consume(_, _ string, autoAck, _, _, _ bool, _ amqp.Table) (<-chan amqp.Delivery, error) {
 	f.autoAck = autoAck
+	if f.onConsume != nil {
+		f.onConsume()
+	}
 	return f.deliveries, f.consumeErr
 }
 
-func (f *fakeInbox) Cancel(consumer string, _ bool) error {
+func (f *fakeInbox) Cancel(consumer string, noWait bool) error {
+	if noWait {
+		return errors.New("cancel without an answer")
+	}
 	f.cancelled = append(f.cancelled, consumer)
-	return nil
+	if f.onCancel != nil {
+		f.onCancel()
+	}
+	return f.cancelErr
 }
 
 // fakeAcknowledger records the answers to the deliveries.
@@ -36,7 +51,10 @@ type fakeAcknowledger struct {
 	answers []string
 }
 
-func (f *fakeAcknowledger) Ack(uint64, bool) error {
+func (f *fakeAcknowledger) Ack(_ uint64, multiple bool) error {
+	if multiple {
+		return errors.New("ack of several deliveries")
+	}
 	f.answers = append(f.answers, "ack")
 	return nil
 }
@@ -118,6 +136,127 @@ func TestConsumerStopsWithDeliveriesWaiting(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, calls)
 	}
+}
+
+// cancelOnDone ends its context when Done is called after armed is set.
+type cancelOnDone struct {
+	context.Context
+	cancel context.CancelFunc
+	armed  bool
+}
+
+func (c *cancelOnDone) Done() <-chan struct{} {
+	if c.armed {
+		c.cancel()
+	}
+	return c.Context.Done()
+}
+
+// The context ends between the check of ctx and the select. A second delivery
+// or the end of the deliveries is ready by then, and the select takes it half
+// of the time.
+func TestConsumerStopsWithTheDeliveriesReady(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		for range 20 {
+			in := &fakeInbox{deliveries: make(chan amqp.Delivery, 2)}
+			in.deliveries <- amqp.Delivery{}
+			if closed {
+				close(in.deliveries)
+			} else {
+				in.deliveries <- amqp.Delivery{}
+			}
+			inner, cancel := context.WithCancel(context.Background())
+			ctx := &cancelOnDone{Context: inner, cancel: cancel}
+			calls := 0
+
+			err := consumerOn(in).Run(ctx, func(broker.Message) {
+				calls++
+				ctx.armed = true
+			})
+
+			require.NoError(t, err, "closed=%t", closed)
+			require.Equal(t, 1, calls, "closed=%t", closed)
+		}
+	}
+}
+
+func TestConsumerStopsDuringTheSubscription(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	in := &fakeInbox{consumeErr: amqp.ErrClosed, onConsume: cancel}
+
+	assert.NoError(t, consumerOn(in).Run(ctx, func(broker.Message) {}))
+}
+
+func TestConsumerStopsOnAClosedChannel(t *testing.T) {
+	failed := errors.New("write failed")
+	cases := []struct{ cancelErr, want error }{
+		{amqp.ErrClosed, nil},
+		{failed, failed},
+	}
+	for _, tt := range cases {
+		ctx, cancel := context.WithCancel(context.Background())
+		in := &fakeInbox{onConsume: cancel, cancelErr: tt.cancelErr}
+
+		assert.ErrorIs(t, consumerOn(in).Run(ctx, func(broker.Message) {}), tt.want)
+	}
+}
+
+// slowCloseConn is a TCP connection whose Close releases the calls that wait
+// on it and returns 100 ms later.
+type slowCloseConn struct {
+	net.Conn
+	released chan struct{}
+	finished atomic.Bool
+}
+
+func (c *slowCloseConn) Close() error {
+	close(c.released)
+	time.Sleep(100 * time.Millisecond)
+	c.finished.Store(true)
+	return nil
+}
+
+// The broker never answers basic.cancel.
+func TestConsumerClosesTheSocketOfAStuckStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw := &slowCloseConn{released: make(chan struct{})}
+		ctx, cancel := context.WithCancel(t.Context())
+		in := &fakeInbox{onConsume: cancel, cancelErr: net.ErrClosed}
+		c := consumerOn(in)
+		c.raw = raw
+		in.onCancel = func() {
+			assert.Error(t, c.Health(), "no subscription during the stop")
+			select {
+			case <-raw.released:
+			case <-time.After(time.Minute):
+			}
+		}
+		started := time.Now()
+
+		err := c.Run(ctx, func(broker.Message) {})
+
+		assert.NoError(t, err)
+		assert.True(t, raw.finished.Load(), "Run returned before the socket was closed")
+		assert.Equal(t, closeTimeout+100*time.Millisecond, time.Since(started))
+	})
+}
+
+func TestConsumerHealthEndsWithTheSubscription(t *testing.T) {
+	in := &fakeInbox{deliveries: make(chan amqp.Delivery, 1)}
+	in.deliveries <- amqp.Delivery{}
+	close(in.deliveries)
+	c := consumerOn(in)
+	// The notice belongs to a subscription that ended before.
+	cancelled := make(chan string, 1)
+	cancelled <- "feed-test"
+	c.cancelled = cancelled
+
+	err := c.Run(context.Background(), func(broker.Message) {
+		assert.NoError(t, c.Health())
+	})
+
+	require.ErrorIs(t, err, errCancelled)
+	assert.Error(t, c.Health())
 }
 
 func TestConsumerReportsWhyTheSubscriptionEnded(t *testing.T) {

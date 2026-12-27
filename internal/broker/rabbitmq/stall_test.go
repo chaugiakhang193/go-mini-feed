@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +28,7 @@ var (
 	channelOpen     = method{20, 10}
 	connectionClose = method{10, 50}
 	exchangeDeclare = method{40, 10}
+	queueDeclare    = method{50, 10}
 	basicPublish    = method{60, 40}
 	confirmSelect   = method{85, 10}
 )
@@ -37,18 +39,25 @@ type stallSpec struct {
 	at    method // the broker stops reading the held connection when this arrives
 	beats bool   // send a heartbeat frame every 2 s
 	drop  bool   // close the first connection at basic.publish instead of answering channel.close
+	// refused is answered with channel.close and the code 406 on every
+	// connection.
+	refused method
+	// blocked answers basic.publish with connection.blocked.
+	blocked bool
 }
 
 // stallServer is a fake broker on 127.0.0.1. It answers the handshake,
 // channel.open, exchange.declare, confirm.select and connection.close. It
-// sends no confirms. The held connection gets no answer and is not read until
-// the test releases it. Then it is closed.
+// sends no confirms and does not answer queue.declare. The held connection
+// gets no answer and is not read until the test releases it. Then it is
+// closed.
 type stallServer struct {
 	ln      net.Listener
 	spec    stallSpec
 	reached chan struct{}
 	freed   chan struct{}
 	once    sync.Once
+	ended   chan struct{} // gets a value when the client ends a connection
 }
 
 // newStallServer starts the broker. The test ends it.
@@ -56,7 +65,7 @@ func newStallServer(t *testing.T, spec stallSpec) *stallServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := &stallServer{ln: ln, spec: spec, reached: make(chan struct{}, 1), freed: make(chan struct{})}
+	s := &stallServer{ln: ln, spec: spec, reached: make(chan struct{}, 1), freed: make(chan struct{}), ended: make(chan struct{}, 1)}
 	go func() {
 		for n := 0; ; n++ {
 			conn, err := ln.Accept()
@@ -93,6 +102,16 @@ func (s *stallServer) waitUntilHeld(t *testing.T) {
 	}
 }
 
+// waitUntilEnded fails the test when the client keeps its connection for 5 s.
+func (s *stallServer) waitUntilEnded(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client left its connection open")
+	}
+}
+
 // answer speaks AMQP 0-9-1 on the n-th connection. out serializes the writes
 // to conn.
 func (s *stallServer) answer(conn net.Conn, n int) {
@@ -110,6 +129,12 @@ func (s *stallServer) answer(conn net.Conn, n int) {
 	writeMethod(&out, conn, 0, method{10, 10}, append(start, longstr("en_US")...))
 	for {
 		f, err := readFrame(conn)
+		if err != nil || f.method == connectionClose {
+			select {
+			case s.ended <- struct{}{}:
+			default:
+			}
+		}
 		if err != nil {
 			return
 		}
@@ -130,6 +155,11 @@ func (s *stallServer) answer(conn net.Conn, n int) {
 // reply answers one frame of the client. It returns false when the connection
 // has to close.
 func (s *stallServer) reply(out *sync.Mutex, conn io.Writer, n int, f frame) bool {
+	if f.method == s.spec.refused && f.method != (method{}) {
+		args := append([]byte{0x01, 0x96}, shortstr("refused")...)
+		writeMethod(out, conn, f.channel, method{20, 40}, append(args, 0, 0, 0, 0))
+		return true
+	}
 	switch f.method {
 	case startOk:
 		// connection.tune: channel-max 2047, frame-max 128 KiB, heartbeat 10 s
@@ -147,6 +177,10 @@ func (s *stallServer) reply(out *sync.Mutex, conn io.Writer, n int, f frame) boo
 	case confirmSelect:
 		writeMethod(out, conn, f.channel, method{85, 11}, nil)
 	case basicPublish:
+		if s.spec.blocked {
+			writeMethod(out, conn, 0, method{10, 60}, shortstr("low on memory"))
+			return true
+		}
 		// basic.publish has no reply. The first connection fails on it.
 		if n > 0 {
 			return true
@@ -393,6 +427,96 @@ func TestCancelUnblocksDial(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "dial 127.0.0.1:")
+}
+
+// The connection is open, and one request of the setup gets no answer.
+func TestCancelUnblocksTheSetupOfAConnection(t *testing.T) {
+	publisher := func(ctx context.Context, cfg Config) error {
+		cfg.Confirm = true
+		_, err := Dial(ctx, cfg)
+		return err
+	}
+	consumer := func(ctx context.Context, cfg Config) error {
+		_, err := DialConsumer(ctx, cfg, Queue{Name: "q", Exchange: "x", BindingKey: "#", Prefetch: 1})
+		return err
+	}
+	cases := []struct {
+		name string
+		at   method
+		dial func(context.Context, Config) error
+	}{
+		{"confirm_select", confirmSelect, publisher},
+		{"exchange_declare", exchangeDeclare, consumer},
+		{"queue_declare", queueDeclare, consumer},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newStallServer(t, stallSpec{at: tc.at})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- tc.dial(ctx, srv.config()) }()
+			srv.waitUntilHeld(t)
+
+			assertUnblocked(t, done, cancel, srv.release)
+		})
+	}
+}
+
+func TestDialClosesTheConnectionWhenConfirmsAreRefused(t *testing.T) {
+	srv := newStallServer(t, stallSpec{held: -1, refused: confirmSelect})
+	cfg := srv.config()
+	cfg.Confirm = true
+
+	_, err := Dial(context.Background(), cfg)
+
+	var refusal *amqp.Error
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, amqp.PreconditionFailed, refusal.Code)
+	srv.waitUntilEnded(t)
+}
+
+// A queue that exists with other arguments is refused every time.
+func TestRedialConsumerGivesUpOnARefusedQueue(t *testing.T) {
+	srv := newStallServer(t, stallSpec{held: -1, refused: queueDeclare})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := RedialConsumer(ctx, srv.config(), Queue{Name: "q", Exchange: "x", BindingKey: "#", Prefetch: 1})
+
+	var refusal *amqp.Error
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, amqp.PreconditionFailed, refusal.Code)
+	assert.NoError(t, ctx.Err(), "RedialConsumer waited for its context")
+	srv.waitUntilEnded(t)
+}
+
+// The broker closes the channel over a publish and keeps the connection.
+func TestHealthReportsAClosedChannel(t *testing.T) {
+	srv := newStallServer(t, stallSpec{held: -1})
+	c, err := Dial(context.Background(), srv.config())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Health())
+
+	require.NoError(t, c.Publish(context.Background(), broker.Envelope{Exchange: "missing"}))
+
+	assert.Eventually(t, func() bool { return c.Health() != nil }, 5*time.Second, 5*time.Millisecond)
+	assert.False(t, c.sess.conn.(*amqp.Connection).IsClosed())
+}
+
+func TestHealthFollowsConnectionBlocked(t *testing.T) {
+	srv := newStallServer(t, stallSpec{held: -1, blocked: true})
+	c, err := Dial(context.Background(), srv.config())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Health())
+
+	require.NoError(t, c.Publish(context.Background(), broker.Envelope{Exchange: "ex"}))
+
+	require.Eventually(t, func() bool { return c.Health() != nil }, 5*time.Second, 5*time.Millisecond)
+	assert.ErrorContains(t, c.Health(), "blocks publishers")
 }
 
 // The context ends while the TCP connection is opening. The connection that
