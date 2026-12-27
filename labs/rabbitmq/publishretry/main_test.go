@@ -66,6 +66,41 @@ func TestKeepTryingEndsWithItsContext(t *testing.T) {
 	})
 }
 
+// waitingNow returns a closed channel with the messages 1 to count.
+func waitingNow(count int) <-chan int {
+	waiting := make(chan int, count)
+	for seq := 1; seq <= count; seq++ {
+		waiting <- seq
+	}
+	close(waiting)
+	return waiting
+}
+
+func TestPublishAllRecordsTheFailedMessages(t *testing.T) {
+	got := publishAll(t.Context(), waitingNow(4), nil, func(seq int) error {
+		if seq%2 == 0 {
+			return errors.New("no connection")
+		}
+		return nil
+	})
+
+	assert.Equal(t, published{failed: []int{2, 4}}, got)
+}
+
+func TestPublishAllCatchesUpWhenNothingIsWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		back := make(chan time.Time, 1)
+		back <- time.Now()
+
+		got := publishAll(t.Context(), waitingNow(3), back, func(int) error {
+			time.Sleep(100 * time.Millisecond)
+			return nil
+		})
+
+		assert.Equal(t, 300*time.Millisecond, got.caughtUp)
+	})
+}
+
 func TestAccount(t *testing.T) {
 	// 3 failed but arrived, 4 failed and is gone, 2 arrived twice.
 	got := account(6, []int{1, 2, 2, 3, 6}, []int{3, 4}, []int{5})

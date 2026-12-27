@@ -65,6 +65,7 @@ func TestConfirmPublisherHoldsMessagesWhileBlocked(t *testing.T) {
 		require.NoError(t, <-done)
 		assert.Equal(t, []int{1, 2, 3}, sent)
 		assert.EqualValues(t, 3, p.confirmed.Load())
+		assert.False(t, p.blocked.isClosed())
 	})
 }
 
@@ -88,6 +89,26 @@ func TestConfirmPublisherSendsAnOverdueMessageOnce(t *testing.T) {
 		assert.EqualValues(t, 1, p.overdue.Load())
 		assert.EqualValues(t, 2, p.confirmed.Load())
 	})
+}
+
+// nacked is the confirm of a message the broker could not store.
+type nacked struct{}
+
+func (nacked) WaitContext(context.Context) (bool, error) { return false, nil }
+
+func TestConfirmPublisherStopsAtANack(t *testing.T) {
+	var sent []int
+	p := &confirmPublisher{
+		blocked: &gate{},
+		send: func(seq int) (confirmation, error) {
+			sent = append(sent, seq)
+			return nacked{}, nil
+		},
+	}
+
+	assert.EqualError(t, p.run(t.Context(), dueNow(2)), "message 1: not confirmed")
+	assert.Equal(t, []int{1}, sent)
+	assert.Zero(t, p.confirmed.Load())
 }
 
 func TestConfirmPublisherStopsWaitingWithItsContext(t *testing.T) {
