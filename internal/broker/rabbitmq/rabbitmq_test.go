@@ -95,7 +95,7 @@ func TestDeclareExchangeIsADurableTopic(t *testing.T) {
 }
 
 func TestDeclareExchangeReturnsTheBrokerError(t *testing.T) {
-	boom := errors.New("precondition failed")
+	boom := &amqp.Error{Code: amqp.PreconditionFailed, Server: true}
 	c := clientOn(&fakeChannel{declareErr: boom}, &fakeConn{})
 
 	err := c.DeclareExchange(context.Background(), "demo_all_raw")
@@ -541,7 +541,7 @@ func TestDeclareExchangeReconnectsWhenTheConnectionIsClosed(t *testing.T) {
 
 func TestDeclareExchangeDoesNotReconnectOnARefusal(t *testing.T) {
 	first := newSession()
-	refusal := &amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - inequivalent arg 'type'"}
+	refusal := &amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - inequivalent arg 'type'", Server: true}
 	first.ch.declareErr = refusal
 	d := &fakeDialer{}
 	w := &fakeWait{}

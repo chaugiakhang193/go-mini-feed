@@ -408,6 +408,28 @@ func TestCancelUnblocksDeclareExchange(t *testing.T) {
 	assertUnblocked(t, done, cancel, srv.release)
 }
 
+// The connection breaks while the client waits for exchange.declare-ok. The
+// library reports an error with the code 501 for that and not ErrClosed.
+func TestDeclareExchangeReconnectsWhenTheConnectionBreaksBeforeTheAnswer(t *testing.T) {
+	t.Parallel()
+	srv := newStallServer(t, stallSpec{at: exchangeDeclare})
+	c, err := Dial(context.Background(), srv.config())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	done := make(chan error, 1)
+	go func() { done <- c.DeclareExchange(context.Background(), "ex") }()
+	srv.waitUntilHeld(t)
+
+	srv.release()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeclareExchange has not returned")
+	}
+}
+
 // The connection breaks with a message unconfirmed, and the next one gets no
 // answer to channel.open.
 func TestCancelUnblocksSync(t *testing.T) {

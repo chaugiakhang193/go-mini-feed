@@ -178,13 +178,15 @@ func buildURL(cfg Config) (string, error) {
 // It returns the error of ctx when ctx ends before the broker has answered.
 // The connection is closed in that case.
 //
-// A declaration that finds the connection closed (amqp.ErrClosed) ends the
-// session. DeclareExchange then connects again the way Publish does, with the
-// remembered exchanges declared on the new session, and declares name once
-// more. A client left without a session by a cancelled reconnection connects
-// again the same way before the declaration. Reconnection ends when ctx
-// ends or the broker refuses the reconnection or a remembered declaration.
-// A refusal during the declaration of name is returned immediately.
+// A declaration that fails without a refusal ends the session. The usual
+// reason is a connection that was closed before it or broke before the answer.
+// DeclareExchange then connects again the way Publish does, with the remembered
+// exchanges declared on the new session, and declares name once more. It
+// returns any error of the second declaration. A client left without a session
+// by a cancelled reconnection connects again the same way before the
+// declaration. Reconnection ends when ctx ends or the broker refuses the
+// reconnection or a remembered declaration. A refusal during the declaration
+// of name is returned immediately.
 func (c *Client) DeclareExchange(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -199,7 +201,7 @@ func (c *Client) DeclareExchange(ctx context.Context, name string) error {
 		}
 	}
 	err := declareTopic(c.sess.ch, name)
-	if err != nil && ctx.Err() == nil && errors.Is(err, amqp.ErrClosed) {
+	if err != nil && ctx.Err() == nil && !refused(err) {
 		log.Printf("WARN op=declare_failed exchange=%s err=%v", name, err)
 		c.dropSession()
 		if err := c.reconnect(ctx); err != nil {
