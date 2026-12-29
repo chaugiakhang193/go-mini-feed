@@ -2,14 +2,17 @@ package pipeline
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,9 +23,13 @@ const (
 	startLimit = 15 * time.Second
 
 	// stopLimit is above the 3 s the programs take at most to send what is
-	// queued. Nothing is queued when the test stops them.
-	stopLimit = 5 * time.Second
+	// queued and the 2 s they wait for the broker to confirm a close.
+	stopLimit = 10 * time.Second
 )
+
+// endWithTest makes the kernel end a program when the test process dies. It
+// is nil on systems that cannot do it.
+var endWithTest *syscall.SysProcAttr
 
 var monitorStarted = regexp.MustCompile(`op=monitor_started addr=(\S+)`)
 
@@ -65,11 +72,21 @@ func (s *stack) startWith(t *testing.T, env []string, name string, args ...strin
 	// The race detector sleeps for a second at the exit by default.
 	p.cmd.Env = append(append(os.Environ(), "GORACE=atexit_sleep_ms=0"), env...)
 	p.cmd.Stdout, p.cmd.Stderr = p, p
-	require.NoError(t, p.cmd.Start())
+	p.cmd.SysProcAttr = endWithTest
+	started := make(chan error)
 	go func() {
 		defer close(p.exited)
-		_ = p.cmd.Wait() // the tests read ProcessState
+		// Linux sends Pdeathsig when the thread that started the program ends.
+		// The lock keeps the thread until Wait has returned.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		err := p.cmd.Start()
+		started <- err
+		if err == nil {
+			_ = p.cmd.Wait() // the tests read ProcessState
+		}
 	}()
+	require.NoError(t, <-started)
 	t.Cleanup(func() {
 		_ = p.cmd.Process.Kill()
 		<-p.exited
@@ -110,10 +127,16 @@ func (p *process) monitorAddr(t *testing.T) string {
 
 func (p *process) waitForHealth(t *testing.T) {
 	t.Helper()
+	p.waitForStatus(t, http.StatusOK)
+}
+
+// waitForStatus waits until /health answers with the status code want.
+func (p *process) waitForStatus(t *testing.T, want int) {
+	t.Helper()
 	url := "http://" + p.monitorAddr(t) + "/health"
-	p.waitFor(t, url, func() bool {
+	p.waitFor(t, fmt.Sprintf("status %d of %s", want, url), func() bool {
 		status, _ := get(url)
-		return status == http.StatusOK
+		return status == want
 	})
 }
 

@@ -62,7 +62,14 @@ func TestMain(m *testing.M) {
 // buildAndRun builds the programs once for all tests. The race detector is on
 // in them too. A program that finds a race ends with status 66.
 func buildAndRun(m *testing.M) int {
-	dir, err := os.MkdirTemp("", "pipeline")
+	// go test puts the test binary into a work directory and removes that
+	// directory even when the test was killed.
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(exe), "programs")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -87,7 +94,10 @@ type stack struct {
 	dir       string
 	appFile   string
 	groupFile string
-	recordKey string
+	// instrument is the one the simulator starts with. The processor keeps its
+	// records under recordKey.
+	instrument sim.Instrument
+	recordKey  string
 }
 
 // newStack skips the test unless RABBITMQ_INTEGRATION=1. It writes the
@@ -123,7 +133,8 @@ func newStack(t *testing.T) *stack {
 
 	instruments, err := sim.Instruments(1, rand.New(rand.NewPCG(1, 0)))
 	require.NoError(t, err)
-	s.recordKey = "MAIN:" + instruments[0].SecurityID
+	s.instrument = instruments[0]
+	s.recordKey = "MAIN:" + s.instrument.SecurityID
 
 	s.clean(t)
 	t.Cleanup(func() { s.clean(t) })
@@ -191,9 +202,8 @@ func (s *stack) channel(t *testing.T, vhost string) *amqp.Channel {
 	return ch
 }
 
-// tap binds queue to exchange and returns a function that waits for want
-// messages and returns every body in the queue. The exchange is declared the
-// way the programs do it.
+// tap binds queue to exchange and returns a function that drains it. The
+// exchange is declared the way the programs do it.
 func (s *stack) tap(t *testing.T, vhost, exchange, queue string) func(want int) [][]byte {
 	t.Helper()
 	ch := s.channel(t, vhost)
@@ -203,18 +213,24 @@ func (s *stack) tap(t *testing.T, vhost, exchange, queue string) func(want int) 
 	require.NoError(t, ch.QueueBind(queue, "#", exchange, false, nil))
 	return func(want int) [][]byte {
 		t.Helper()
-		var bodies [][]byte
-		require.Eventually(t, func() bool {
-			for {
-				m, ok, err := ch.Get(queue, true)
-				if err != nil || !ok {
-					return len(bodies) >= want
-				}
-				bodies = append(bodies, m.Body)
-			}
-		}, arrivalLimit, 10*time.Millisecond, "queue %s did not get %d messages", queue, want)
-		return bodies
+		return s.drain(t, ch, queue, want)
 	}
+}
+
+// drain waits for want messages and returns every body in the queue.
+func (s *stack) drain(t *testing.T, ch *amqp.Channel, queue string, want int) [][]byte {
+	t.Helper()
+	var bodies [][]byte
+	require.Eventually(t, func() bool {
+		for {
+			m, ok, err := ch.Get(queue, true)
+			if err != nil || !ok {
+				return len(bodies) >= want
+			}
+			bodies = append(bodies, m.Body)
+		}
+	}, arrivalLimit, 10*time.Millisecond, "queue %s did not get %d messages", queue, want)
+	return bodies
 }
 
 func (s *stack) redis(t *testing.T, db int) *redis.Client {

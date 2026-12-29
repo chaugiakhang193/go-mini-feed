@@ -173,9 +173,11 @@ GitHub Actions runs `gofmt`, `make vet`, `go build` and `make race` in one job, 
 `make itest` in another, on every push to `main` and on every pull request.
 
 `make itest` ends with `test/pipeline`. It builds the four programs, sends one tick from the simulator to a Redis channel and
-stops every program with a signal. It uses exchanges, queues, UDP ports and Redis databases (14 and 15) of its own and
-removes what it created, so it can run next to a pipeline in use. The host needs a default route on an interface that
-can do multicast, and the test fails with a hint when a datagram does not come back.
+stops every program with a signal. A TCP proxy in front of RabbitMQ also cuts the connections of the gateway and of the
+processor and keeps a confirm from the processor, and the containers run on. The test uses exchanges, queues, UDP ports
+and Redis databases (14 and 15) of its own and removes what it created, so it can run next to a pipeline in use. The
+host needs a default route on an interface that can do multicast, and the test fails with a hint when a datagram does
+not come back.
 
 The simulator needs no containers. It sends each packet kind to the multicast group of the same name in
 `configs/multicast/demo.yaml`:
