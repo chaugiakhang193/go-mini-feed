@@ -1,5 +1,7 @@
 # go-mini-feed
 
+[![CI](https://github.com/chaugiakhang193/go-mini-feed/actions/workflows/ci.yml/badge.svg)](https://github.com/chaugiakhang193/go-mini-feed/actions/workflows/ci.yml)
+
 A learning project: a small market-data feed pipeline written in Go. The pipeline receives FIX 4.4 messages
 over UDP multicast, forwards the raw bytes through RabbitMQ, parses them into JSON and hands the results to
 downstream consumers; the status table below shows what exists today. Everything runs locally, and every
@@ -160,11 +162,15 @@ make up        # RabbitMQ + Redis, waits until healthy
 make smoke     # vhosts, the dev user and Redis answer
 make config    # load and print the gateway configuration
 make race      # unit tests with the race detector
+make itest     # integration tests against the running stack
 make down
 ```
 
 RabbitMQ listens on `localhost:5673` with its management UI at `http://localhost:15673`, and Redis on
 `localhost:6381`. The `lab` / `lab` user exists for local development only, and every port binds to `127.0.0.1`.
+
+GitHub Actions runs `gofmt`, `make vet`, `go build` and `make race` in one job, and `make up`, `make smoke` and
+`make itest` in another, on every push to `main` and on every pull request.
 
 The simulator needs no containers. It sends each packet kind to the multicast group of the same name in
 `configs/multicast/demo.yaml`:
