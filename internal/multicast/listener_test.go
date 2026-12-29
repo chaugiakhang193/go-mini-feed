@@ -267,3 +267,40 @@ func TestRunDoesNotReadOnceCancelled(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Zero(t, r.reads.Load(), "reads after the context ended")
 }
+
+// noDeadline fails to set the deadline with err. A Read without a deadline
+// could block for ever.
+type noDeadline struct {
+	countingReader
+	err error
+}
+
+func (r *noDeadline) SetReadDeadline(time.Time) error { return r.err }
+
+func TestRunDoesNotReadWithoutADeadline(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		wantErr string
+	}{
+		{"closed socket", &net.OpError{Op: "set", Err: net.ErrClosed}, ""},
+		{"broken socket", errors.New("boom"), "group price: set read deadline: boom"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &noDeadline{err: tt.err}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+
+			err := NewListener("price", r, testDeadline, nil).Run(ctx, make(chan Packet, 1))
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tt.wantErr)
+			}
+			assert.NoError(t, ctx.Err(), "Run went on until the context ended")
+			assert.Zero(t, r.reads.Load())
+		})
+	}
+}

@@ -50,5 +50,6 @@ test: ## Run unit tests
 race: ## Run unit tests with the race detector (never cached)
 	go test -race -count=1 ./...
 
-itest: ## Run the RabbitMQ integration tests (needs make up)
+itest: ## Run the integration tests, then one tick through all four programs (needs make up)
 	RABBITMQ_INTEGRATION=1 go test -race -count=1 -run Integration ./internal/broker/...
+	RABBITMQ_INTEGRATION=1 go test -race -count=1 -run Integration ./test/pipeline

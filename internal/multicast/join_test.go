@@ -1,11 +1,13 @@
 package multicast
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -93,4 +95,19 @@ func TestJoinRejectsAnInvalidAddress(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, conn)
 	assert.Contains(t, err.Error(), "group test")
+}
+
+func TestJoinReportsAPortInUse(t *testing.T) {
+	// A socket without SO_REUSEADDR keeps the port to itself.
+	taken, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	require.NoError(t, err)
+	t.Cleanup(func() { taken.Close() })
+	port := taken.LocalAddr().(*net.UDPAddr).Port
+	g := config.Group{Name: "test", Address: "239.255.10.250", Port: port}
+
+	conn, _, err := Join(g, nil, 65536)
+
+	assert.Nil(t, conn)
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
+	assert.ErrorContains(t, err, fmt.Sprintf("group test: join 239.255.10.250:%d", port))
 }

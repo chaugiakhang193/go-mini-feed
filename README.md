@@ -162,7 +162,7 @@ make up        # RabbitMQ + Redis, waits until healthy
 make smoke     # vhosts, the dev user and Redis answer
 make config    # load and print the gateway configuration
 make race      # unit tests with the race detector
-make itest     # integration tests against the running stack
+make itest     # integration tests against the running stack, with multicast on this host
 make down
 ```
 
@@ -171,6 +171,11 @@ RabbitMQ listens on `localhost:5673` with its management UI at `http://localhost
 
 GitHub Actions runs `gofmt`, `make vet`, `go build` and `make race` in one job, and `make up`, `make smoke` and
 `make itest` in another, on every push to `main` and on every pull request.
+
+`make itest` ends with `test/pipeline`. It builds the four programs, sends one tick from the simulator to a Redis channel and
+stops every program with a signal. It uses exchanges, queues, UDP ports and Redis databases (14 and 15) of its own and
+removes what it created, so it can run next to a pipeline in use. The host needs a default route on an interface that
+can do multicast, and the test fails with a hint when a datagram does not come back.
 
 The simulator needs no containers. It sends each packet kind to the multicast group of the same name in
 `configs/multicast/demo.yaml`:
@@ -597,6 +602,7 @@ internal/refstore/         Redis persistence for instrument definitions and day 
 internal/relay/            validates, deduplicates and forwards trades
 internal/sim/              synthetic market: instruments, packets, order books, trades, scenarios, network faults
 pkg/feed/                  JSON messages the processor publishes, importable by consumers
+test/pipeline/             one tick through the four programs, against the local stack
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder
 labs/feedtraps/            mistakes in reading books, times and totals next to the tracker

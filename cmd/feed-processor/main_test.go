@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -90,4 +93,29 @@ func TestHandlersWithTheRepositoryConfig(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.envelopes[1].Body, &trade))
 	assert.Equal(t, "AAA", trade.Symbol)
 	assert.Equal(t, feed.SideBuy, trade.Side)
+}
+
+// The processor works from memory while Redis is down. Only the broker keeps
+// it from starting.
+func TestRunNeedsTheBrokerAndNotRedis(t *testing.T) {
+	app, err := config.LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	down := ln.Addr().(*net.TCPAddr)
+	require.NoError(t, ln.Close())
+	env := &config.Env{
+		RabbitMQHost: down.IP.String(), RabbitMQPort: down.Port, RabbitMQUser: "lab", RabbitMQPassword: "s3cr3t-value",
+		RedisAddr: down.String(), RedisPassword: "s3cr3t-value",
+	}
+	var logged bytes.Buffer
+	output := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(output) })
+
+	err = run(context.Background(), app, env, "127.0.0.1:0")
+
+	require.ErrorContains(t, err, "dial "+down.String())
+	assert.Contains(t, logged.String(), "WARN op=store_unavailable addr="+down.String())
+	assert.NotContains(t, err.Error()+logged.String(), "s3cr3t-value")
 }

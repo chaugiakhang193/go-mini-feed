@@ -69,3 +69,36 @@ func TestMatchInterface(t *testing.T) {
 		})
 	}
 }
+
+func TestFindInterfaceReadsTheCardsOfTheHost(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	require.NoError(t, err)
+	const usable = net.FlagUp | net.FlagMulticast
+	for _, ifi := range ifaces {
+		addrs, err := ifi.Addrs()
+		require.NoError(t, err)
+		for _, a := range addrs {
+			ip, _, err := net.ParseCIDR(a.String())
+			if err != nil || ip.To4() == nil || ifi.Flags&usable != usable {
+				continue
+			}
+
+			found, err := FindInterface(ip.String())
+
+			require.NoError(t, err)
+			require.NotNil(t, found)
+			assert.Equal(t, ifi.Name, found.Name)
+			return
+		}
+	}
+	t.Skip("no interface with an IPv4 address can receive multicast")
+}
+
+func TestFindInterfaceRejectsAnAddressItCannotUse(t *testing.T) {
+	_, err := FindInterface("192.0.2")
+	assert.ErrorContains(t, err, "interface address: ")
+
+	// The range 192.0.2.0/24 is reserved for documentation.
+	_, err = FindInterface("192.0.2.10")
+	assert.ErrorIs(t, err, ErrNoInterface)
+}

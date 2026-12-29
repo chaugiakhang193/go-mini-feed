@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -285,4 +287,68 @@ func TestRecorderForSkipsGroupsWithoutRawLog(t *testing.T) {
 	// it will not call Record.
 	rec := recorderFor(config.Group{RawLog: &off}, raw)
 	assert.True(t, rec == nil, "recorderFor returned %T, not a nil interface", rec)
+}
+
+// freePort returns a UDP port that was free a moment ago.
+func freePort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	require.NoError(t, err)
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	require.NoError(t, conn.Close())
+	return port
+}
+
+func TestJoinClosesTheOpenSocketsWhenOneGroupFails(t *testing.T) {
+	off := false
+	port := freePort(t)
+	mc := &config.Multicast{Market: "demo", Groups: []config.Group{
+		{Name: "first", Address: "239.255.10.240", Port: port, RawLog: &off},
+		{Name: "second", Address: "239.255.10", Port: port, RawLog: &off},
+	}}
+
+	_, _, err := join(mc, nil, config.Gateway{ReadBufferBytes: 65536, ReadDeadline: testDeadline}, nil)
+
+	require.ErrorContains(t, err, "group second")
+	// A plain socket cannot share the port with one that is still open.
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: port})
+	require.NoError(t, err, "the socket of the first group is still open")
+	require.NoError(t, conn.Close())
+}
+
+func TestJoinWarnsAboutAShortReadBuffer(t *testing.T) {
+	raw, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	if err != nil {
+		t.Skipf("the granted size is read back only on Linux: %v", err)
+	}
+	limit, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, err)
+	off := false
+	mc := &config.Multicast{Market: "demo", Groups: []config.Group{
+		{Name: "price", Address: "239.255.10.241", Port: freePort(t), RawLog: &off},
+	}}
+
+	for _, tt := range []struct {
+		name string
+		size int
+		want string
+	}{
+		{"within the limit", 65536, " op=read_buffer group=price requested=65536 granted=65536\n"},
+		{"above the limit", 2 * limit, fmt.Sprintf(" WARN op=read_buffer group=price requested=%d granted=%d hint=raise net.core.rmem_max\n", 2*limit, limit)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			output := log.Writer()
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(output) })
+
+			sources, conns, err := join(mc, nil, config.Gateway{ReadBufferBytes: tt.size, ReadDeadline: testDeadline}, nil)
+
+			require.NoError(t, err)
+			t.Cleanup(func() { closeAll(conns) })
+			require.Len(t, sources, 1)
+			assert.Equal(t, "price", sources[0].Group())
+			assert.True(t, strings.HasSuffix(logged.String(), tt.want), logged.String())
+		})
+	}
 }
