@@ -2,7 +2,7 @@ name: go-mini-feed
 
 services:
   rabbitmq:
-    image: rabbitmq:4-management
+    image: rabbitmq:4.3.6-management
     ports:
       - "127.0.0.1:5673:5672"
       - "127.0.0.1:15673:15672"
