@@ -372,9 +372,14 @@ table). An address on no interface, or on an interface that is down or has no `M
 loopback, stops the start-up: joining a group there succeeds and then receives nothing. Groups with `raw_log: true`
 are written to `logs/<UTC date>/<market>/<group>.raw`, one line per packet: the receive time (RFC 3339, UTC), the
 payload length and the payload bytes unchanged, SOH and line breaks included. A full raw log queue drops packets and
-logs `op=raw_log_dropped` instead of slowing the socket reader. The gateway logs `op=packets` every 10 seconds while
-packets arrive and `op=gateway_stopped` with the count per group on exit, as `packets.<group>=n`. Groups may share a port: each socket
-receives only the groups joined on it (on Linux, `IP_MULTICAST_ALL` is turned off).
+logs `op=raw_log_dropped` instead of slowing the socket reader. A raw file that cannot be written, on a full
+disk for example, is logged once as `op=raw_log_write_failed` and tried again every 5 seconds. A line that was only
+partly written is cut off, and `op=raw_log_resumed` gives the packets lost in between. The packets still go to RabbitMQ.
+On exit `op=raw_log_closed` has the totals, and the gateway ends with status 1 because the raw log has a gap.
+
+The gateway logs `op=packets` every 10 seconds while packets arrive and `op=gateway_stopped` with the count per group on
+exit, as `packets.<group>=n`. Groups may share a port: each socket receives only the groups joined on it (on Linux,
+`IP_MULTICAST_ALL` is turned off).
 
 Each socket asks for `read_buffer_bytes` of receive buffer. Linux caps the request at `net.core.rmem_max` without an
 error, so the gateway reads the granted size back and logs it:

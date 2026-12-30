@@ -151,7 +151,7 @@ func main() {
 	// Run returns after every listener has stopped. Nothing records any more,
 	// and the raw log can close.
 	rawErr := raw.Close()
-	log.Printf("op=raw_log_closed dropped=%d", raw.Dropped())
+	log.Printf("op=raw_log_closed dropped=%d lost=%d", raw.Dropped(), raw.Lost())
 	// By the time the broker connections close, Run has counted unsent packets in unpublished.
 	closeBroker(b.Close, client.Returned)
 	if err := errors.Join(runErr, rawErr); err != nil {
