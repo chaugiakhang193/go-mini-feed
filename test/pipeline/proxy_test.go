@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"strconv"
@@ -19,6 +20,9 @@ type proxy struct {
 	mu    sync.Mutex
 	down  bool
 	conns []*proxied // in the order the program opened them
+	// request is what the program has to send for asked to close.
+	request []byte
+	asked   chan struct{}
 }
 
 // proxied is one connection of a program and the one to the broker behind it.
@@ -72,10 +76,16 @@ func (p *proxy) mute(t *testing.T, i int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	require.Greater(t, len(p.conns), i, "connections through the proxy")
-	c := p.conns[i]
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.muted = true
+	p.conns[i].mute()
+}
+
+// muteAt mutes the connection on which the program sends text, before the
+// broker can answer. The returned channel is closed then.
+func (p *proxy) muteAt(text string) <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.request, p.asked = []byte(text), make(chan struct{})
+	return p.asked
 }
 
 func (p *proxy) accept() {
@@ -102,7 +112,7 @@ func (p *proxy) serve(program net.Conn) {
 	}
 	go func() {
 		defer c.close()
-		_, _ = io.Copy(broker, program)
+		_, _ = io.Copy(requests{p, c}, program)
 	}()
 	_, _ = io.Copy(c, broker)
 }
@@ -116,6 +126,29 @@ func (p *proxy) add(c *proxied) bool {
 	}
 	p.conns = append(p.conns, c)
 	return true
+}
+
+// requests passes on what the program sends.
+type requests struct {
+	proxy *proxy
+	conn  *proxied
+}
+
+func (r requests) Write(b []byte) (int, error) {
+	r.proxy.mu.Lock()
+	if r.proxy.request != nil && bytes.Contains(b, r.proxy.request) {
+		r.conn.mute()
+		r.proxy.request = nil
+		close(r.proxy.asked)
+	}
+	r.proxy.mu.Unlock()
+	return r.conn.broker.Write(b)
+}
+
+func (c *proxied) mute() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.muted = true
 }
 
 // Write passes on what the broker has sent.

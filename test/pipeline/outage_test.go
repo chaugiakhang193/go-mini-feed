@@ -28,17 +28,8 @@ func TestIntegrationProcessorAcksNothingWithoutAConfirm(t *testing.T) {
 	// consumes from.
 	broker.mute(t, 0)
 
-	now := time.Now()
-	in := s.instrument
-	definition, err := sim.SecurityDefinition(sim.Header{Seq: 1, SendingTime: now}, in)
-	require.NoError(t, err)
-	book, err := sim.OrderBook(sim.Header{Seq: 1, SendingTime: now}, in.SecurityID, now,
-		[]sim.Level{{Price: in.Low, Size: 100}}, []sim.Level{{Price: in.High, Size: 100}})
-	require.NoError(t, err)
 	ch := s.channel(t, s.app.RabbitMQ.VHost)
-	for _, body := range [][]byte{definition, book} {
-		require.NoError(t, ch.PublishWithContext(t.Context(), s.app.RabbitMQ.Exchanges.Raw, "all", false, false, amqp.Publishing{Body: body}))
-	}
+	book := s.publishBook(t, ch)
 	require.Len(t, quotes(1), 1)
 	processor.stop(t, os.Interrupt)
 
@@ -46,6 +37,23 @@ func TestIntegrationProcessorAcksNothingWithoutAConfirm(t *testing.T) {
 	left := s.drain(t, ch, inputQueue, 1)
 	require.Len(t, left, 1, "messages in the input queue")
 	assert.Equal(t, string(book), string(left[0]))
+}
+
+// publishBook puts a definition and a book into the raw exchange and returns the
+// book. The processor makes one quote of the two.
+func (s *stack) publishBook(t *testing.T, ch *amqp.Channel) []byte {
+	t.Helper()
+	now := time.Now()
+	in := s.instrument
+	definition, err := sim.SecurityDefinition(sim.Header{Seq: 1, SendingTime: now}, in)
+	require.NoError(t, err)
+	book, err := sim.OrderBook(sim.Header{Seq: 1, SendingTime: now}, in.SecurityID, now,
+		[]sim.Level{{Price: in.Low, Size: 100}}, []sim.Level{{Price: in.High, Size: 100}})
+	require.NoError(t, err)
+	for _, body := range [][]byte{definition, book} {
+		require.NoError(t, ch.PublishWithContext(t.Context(), s.app.RabbitMQ.Exchanges.Raw, "all", false, false, amqp.Publishing{Body: body}))
+	}
+	return book
 }
 
 func TestIntegrationGatewayHealthFollowsTheBroker(t *testing.T) {

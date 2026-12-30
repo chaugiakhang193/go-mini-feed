@@ -58,7 +58,13 @@ func main() {
 	// A second Ctrl+C ends the process at once.
 	context.AfterFunc(ctx, stop)
 
-	if err := run(ctx, app, env, queue, *channel); err != nil {
+	err = run(ctx, app, env, queue, *channel)
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		// Ctrl+C came while the start-up waited for Redis or the broker.
+		log.Printf("op=consumer_stopped phase=start")
+		return
+	}
+	if err != nil {
 		log.Fatalf("op=consumer_failed err=%v", err)
 	}
 }
@@ -107,6 +113,10 @@ func run(ctx context.Context, app *config.App, env *config.Env, queue rabbitmq.Q
 	})
 	defer out.Close()
 	if err := out.Ping(ctx).Err(); err != nil {
+		// The client reports its own timeout when ctx ends during the wait.
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return fmt.Errorf("redis %s: %w", env.RedisAddr, err)
 	}
 

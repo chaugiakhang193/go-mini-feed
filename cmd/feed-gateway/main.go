@@ -106,6 +106,9 @@ func main() {
 		Confirm:   true,
 		Mandatory: true,
 	})
+	if stoppedAtStart(ctx, err) {
+		return
+	}
 	if err != nil {
 		log.Fatalf("op=broker_connect_failed host=%s port=%d vhost=%s err=%v",
 			env.RabbitMQHost, env.RabbitMQPort, app.RabbitMQ.VHost, err)
@@ -118,6 +121,9 @@ func main() {
 		replicas, err := dialReplicas(ctx, env, app.Multiplexer.Replicas)
 		if err != nil {
 			client.Close()
+			if stoppedAtStart(ctx, err) {
+				return
+			}
 			log.Fatalf("op=broker_connect_failed host=%s port=%d role=replica err=%v",
 				env.RabbitMQHost, env.RabbitMQPort, err)
 		}
@@ -154,10 +160,24 @@ func main() {
 	log.Printf("op=raw_log_closed dropped=%d lost=%d", raw.Dropped(), raw.Lost())
 	// By the time the broker connections close, Run has counted unsent packets in unpublished.
 	closeBroker(b.Close, client.Returned)
+	if stoppedAtStart(ctx, runErr) {
+		runErr = nil
+	}
 	if err := errors.Join(runErr, rawErr); err != nil {
 		closeAll(conns)
 		log.Fatalf("op=gateway_failed err=%v", err)
 	}
+}
+
+// stoppedAtStart reports whether err only says that ctx has ended. That is the
+// result of a Ctrl+C while the start-up waits for the broker. gateway.Run does
+// not return the error of ctx once its sources run.
+func stoppedAtStart(ctx context.Context, err error) bool {
+	if ctx.Err() == nil || !errors.Is(err, context.Canceled) {
+		return false
+	}
+	log.Printf("op=gateway_stopped phase=start")
+	return true
 }
 
 func closeBroker(closeConnection func() error, returned func() uint64) {

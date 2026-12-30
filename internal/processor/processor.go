@@ -142,7 +142,8 @@ func New(cfg Config) *Processor {
 //
 // Serve returns an error when out or redial fails. An output that out refuses
 // keeps its message in the queue. A requeue would only bring it back to be
-// refused again.
+// refused again. A source that is lost when ctx ends is logged and not an
+// error. The broker has every message without an answer.
 //
 // When ctx ends, cfg.DrainTimeout bounds the time to start more work or wait
 // for output confirms. An ongoing handler or settlement can outlast it.
@@ -164,8 +165,15 @@ func (p *Processor) Serve(ctx context.Context, in Connection, redial func(contex
 		if err := in.Close(); err != nil {
 			log.Printf("WARN op=source_close_failed err=%v", err)
 		}
-		if outErr != nil || srcErr == nil || ctx.Err() != nil {
+		if outErr != nil {
 			return errors.Join(srcErr, outErr)
+		}
+		if srcErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			log.Printf("WARN op=source_lost action=stop err=%v", srcErr)
+			return nil
 		}
 		log.Printf("WARN op=source_lost action=reconnect err=%v", srcErr)
 		var err error

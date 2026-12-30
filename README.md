@@ -299,7 +299,9 @@ RabbitMQ can confirm processor outputs with no queue bound to receive them and t
 
 On Ctrl+C the processor stops receiving and gives queued work and output confirms up to 3 seconds. A handler or
 settlement already in progress can outlast this limit. Messages left without an acknowledgement return to the queue
-when the input connection closes.
+when the input connection closes. The processor then exits with status 0, and a broker that is down does not change
+that. An output the broker refuses ends it with status 1. Ctrl+C while the gateway, the processor or the consumer still
+waits for a connection at its start is a normal stop with status 0 as well.
 
 A broker that restarts does not end the processor. Both connections come back with the backoff of the gateway, and the
 processor declares the queue and subscribes again. The log shows `WARN op=source_lost` and `op=consumer_reconnected`.

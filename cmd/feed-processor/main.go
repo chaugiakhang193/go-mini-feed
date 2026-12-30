@@ -65,7 +65,13 @@ func main() {
 	// then ends the process without the drain.
 	context.AfterFunc(ctx, stop)
 
-	if err := run(ctx, app, env, *httpAddr); err != nil {
+	err = run(ctx, app, env, *httpAddr)
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		// Ctrl+C came while the start-up waited for the broker.
+		log.Printf("op=processor_stopped phase=start")
+		return
+	}
+	if err != nil {
 		log.Fatalf("op=processor_failed err=%v", err)
 	}
 }

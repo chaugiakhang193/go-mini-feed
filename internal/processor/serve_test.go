@@ -108,12 +108,13 @@ func TestServeReturnsWhenTheRedialIsRefused(t *testing.T) {
 	assert.Equal(t, []string{"close first"}, a.list)
 }
 
+// The broker is away when the stop is requested. That is no failure of the
+// processor, and the messages are safe.
 func TestServeDoesNotRedialAfterTheContextHasEnded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	lost := errors.New("connection lost")
 	src := sourceFunc(func(context.Context, func(broker.Message)) error {
 		cancel()
-		return lost
+		return errors.New("connection lost")
 	})
 	redials := 0
 
@@ -125,8 +126,23 @@ func TestServeDoesNotRedialAfterTheContextHasEnded(t *testing.T) {
 		return nil, ctx.Err()
 	}, &output{log: &answers{}})
 
-	assert.ErrorIs(t, err, lost)
+	assert.NoError(t, err)
 	assert.Zero(t, redials)
+}
+
+// A stop does not hide an output the broker refuses during the drain.
+func TestServeReturnsARefusedOutputAfterTheContextHasEnded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &answers{}
+	refused := errors.New("access refused")
+	cfg := handleX(func(fix.Message) (Result, error) {
+		cancel()
+		return Result{Outputs: []broker.Envelope{{Exchange: "trades"}}}, nil
+	})
+
+	err := New(cfg).Serve(ctx, newConnection("first", a, nil, tick(t, "XX01", 1, a)), noRedial, &output{log: a, err: refused})
+
+	assert.ErrorIs(t, err, refused)
 }
 
 func TestServeStopsDuringTheRedial(t *testing.T) {
