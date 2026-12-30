@@ -10,9 +10,17 @@ services:
       - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
       - ./rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      # rabbitmq-diagnostics runs as root here and creates the Erlang cookie when
+      # the file is missing. The broker runs as the user rabbitmq and exits when
+      # root owns the cookie. The first checks fail until the broker created it.
+      # On a busy machine rabbitmq-diagnostics takes longer than five seconds.
+      test:
+        [
+          "CMD-SHELL",
+          "test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q check_port_connectivity",
+        ]
       interval: 5s
-      timeout: 5s
+      timeout: 15s
       retries: 20
 
   redis:
