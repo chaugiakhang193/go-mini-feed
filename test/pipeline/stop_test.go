@@ -93,6 +93,7 @@ func TestIntegrationProgramsStopDuringTheStartUp(t *testing.T) {
 		{"processor connects", "feed-processor", silentBroker},
 		{"processor declares an exchange", "feed-processor", silentAt(func(s *stack) string { return s.app.RabbitMQ.Exchanges.Matched })},
 		{"processor declares its queue", "feed-processor", silentAt(func(*stack) string { return inputQueue })},
+		{"processor waits for Redis", "feed-processor", silentRedis},
 		{"consumer connects", "feed-consumer", silentBroker},
 		{"consumer connects to Redis", "feed-consumer", silentRedis},
 	}

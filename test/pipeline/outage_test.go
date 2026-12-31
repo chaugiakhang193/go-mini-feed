@@ -43,17 +43,35 @@ func TestIntegrationProcessorAcksNothingWithoutAConfirm(t *testing.T) {
 // book. The processor makes one quote of the two.
 func (s *stack) publishBook(t *testing.T, ch *amqp.Channel) []byte {
 	t.Helper()
-	now := time.Now()
-	in := s.instrument
-	definition, err := sim.SecurityDefinition(sim.Header{Seq: 1, SendingTime: now}, in)
+	book := s.book(t, 1)
+	s.publish(t, ch, s.definition(t), book)
+	return book
+}
+
+// definition returns the packet that defines the instrument of the test.
+func (s *stack) definition(t *testing.T) []byte {
+	t.Helper()
+	body, err := sim.SecurityDefinition(sim.Header{Seq: 1, SendingTime: time.Now()}, s.instrument)
 	require.NoError(t, err)
-	book, err := sim.OrderBook(sim.Header{Seq: 1, SendingTime: now}, in.SecurityID, now,
+	return body
+}
+
+// book returns a packet with an order book of the instrument.
+func (s *stack) book(t *testing.T, seq int) []byte {
+	t.Helper()
+	now, in := time.Now(), s.instrument
+	body, err := sim.OrderBook(sim.Header{Seq: seq, SendingTime: now}, in.SecurityID, now,
 		[]sim.Level{{Price: in.Low, Size: 100}}, []sim.Level{{Price: in.High, Size: 100}})
 	require.NoError(t, err)
-	for _, body := range [][]byte{definition, book} {
+	return body
+}
+
+// publish puts the packets into the raw exchange.
+func (s *stack) publish(t *testing.T, ch *amqp.Channel, packets ...[]byte) {
+	t.Helper()
+	for _, body := range packets {
 		require.NoError(t, ch.PublishWithContext(t.Context(), s.app.RabbitMQ.Exchanges.Raw, "all", false, false, amqp.Publishing{Body: body}))
 	}
-	return book
 }
 
 func TestIntegrationGatewayHealthFollowsTheBroker(t *testing.T) {
@@ -95,10 +113,7 @@ func TestIntegrationProcessorHealthFollowsTheBroker(t *testing.T) {
 	broker.setDown(false)
 	processor.waitForHealth(t)
 
-	definition, err := sim.SecurityDefinition(sim.Header{Seq: 1, SendingTime: time.Now()}, s.instrument)
-	require.NoError(t, err)
-	ch := s.channel(t, s.app.RabbitMQ.VHost)
-	require.NoError(t, ch.PublishWithContext(t.Context(), s.app.RabbitMQ.Exchanges.Raw, "all", false, false, amqp.Publishing{Body: definition}))
+	s.publish(t, s.channel(t, s.app.RabbitMQ.VHost), s.definition(t))
 	processor.waitForMetric(t, `feed_processor_outcomes_total{outcome="acked"} 1`)
 	processor.stop(t, syscall.SIGTERM)
 }

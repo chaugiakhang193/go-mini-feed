@@ -27,6 +27,9 @@ const (
 	// at most for a lookup.
 	callTimeout = 500 * time.Millisecond
 
+	// waitInterval is the pause between two attempts of WaitReady.
+	waitInterval = 500 * time.Millisecond
+
 	// expiry is longer than a trading day and shorter than the time from one
 	// day to the next. Totals of yesterday are gone when the market opens.
 	expiry = 12 * time.Hour
@@ -135,11 +138,56 @@ func newClient(cfg Config, db int) *redis.Client {
 	})
 }
 
-// Ping reports whether Redis answers.
+// Ping reports whether Redis answers for both databases.
 func (s *Store) Ping(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
-	return s.definitions.Ping(ctx).Err()
+	for _, db := range []*redis.Client{s.definitions, s.days} {
+		if err := db.Ping(ctx).Err(); err != nil {
+			return fmt.Errorf("ping db %d: %w", db.Options().DB, err)
+		}
+	}
+	return nil
+}
+
+// WaitReady returns nil once Redis answers for both databases. It tries again
+// for as long as Redis is down, hangs or loads its data, and logs only the
+// first failure. It returns an error when Redis refuses the connection, for a
+// wrong password for example, and the error of ctx when ctx ends first. The
+// error never contains the password.
+func (s *Store) WaitReady(ctx context.Context) error {
+	addr, start := s.definitions.Options().Addr, time.Now()
+	for attempt := 1; ; attempt++ {
+		err := s.Ping(ctx)
+		if err == nil {
+			log.Printf("op=store_ready addr=%s attempts=%d ms=%d", addr, attempt, time.Since(start).Milliseconds())
+			return nil
+		}
+		if refused(err) {
+			return fmt.Errorf("redis %s: %w", addr, err)
+		}
+		if attempt == 1 {
+			log.Printf("WARN op=store_waiting addr=%s effect=no messages are received until Redis answers err=%v", addr, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(waitInterval):
+		}
+	}
+}
+
+// refused reports whether err is an answer of Redis that stays the same on the
+// next attempt. A server that loads its data, runs a long script, has no
+// connection left, is a replica without its master or cannot save a snapshot
+// answers with an error too, and that state can pass.
+func refused(err error) bool {
+	var answer redis.Error
+	if !errors.As(err, &answer) {
+		return false
+	}
+	return !redis.IsLoadingError(err) && !redis.IsMaxClientsError(err) && !redis.IsMasterDownError(err) &&
+		!redis.HasErrorPrefix(err, "BUSY ") && !redis.HasErrorPrefix(err, "MISCONF ")
 }
 
 // Load reads the record of key. A day that belongs to another definition is

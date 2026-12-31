@@ -95,9 +95,9 @@ func TestHandlersWithTheRepositoryConfig(t *testing.T) {
 	assert.Equal(t, feed.SideBuy, trade.Side)
 }
 
-// The processor works from memory while Redis is down. Only the broker keeps
-// it from starting.
-func TestRunNeedsTheBrokerAndNotRedis(t *testing.T) {
+// The wait for Redis comes after the connection to the broker. With both down
+// the processor ends and does not wait.
+func TestRunEndsWithoutTheBroker(t *testing.T) {
 	app, err := config.LoadApp("../../configs/config.yaml")
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -116,6 +116,6 @@ func TestRunNeedsTheBrokerAndNotRedis(t *testing.T) {
 	err = run(context.Background(), app, env, "127.0.0.1:0")
 
 	require.ErrorContains(t, err, "dial "+down.String())
-	assert.Contains(t, logged.String(), "WARN op=store_unavailable addr="+down.String())
+	assert.NotContains(t, logged.String(), "op=store_")
 	assert.NotContains(t, err.Error()+logged.String(), "s3cr3t-value")
 }

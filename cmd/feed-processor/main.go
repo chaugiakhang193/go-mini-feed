@@ -2,7 +2,8 @@
 // JSON. It declares the input queue and the output exchanges, handles every
 // message on the partition of its instrument, publishes the trades and the
 // quotes and then acknowledges the message. It keeps what it knows about the
-// instruments in Redis and continues from there after a restart.
+// instruments in Redis and continues from there after a restart. It receives no
+// message before Redis answers.
 package main
 
 import (
@@ -70,7 +71,7 @@ func main() {
 
 	err = run(ctx, app, env, *httpAddr)
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		// Ctrl+C came while the start-up waited for the broker.
+		// Ctrl+C came while the start-up waited for the broker or Redis.
 		log.Printf("op=processor_stopped phase=start")
 		return
 	}
@@ -79,8 +80,8 @@ func main() {
 	}
 }
 
-// run processes the input queue until ctx ends or the broker refuses a
-// connection or an output.
+// run waits for Redis and processes the input queue until ctx ends, Redis
+// refuses the connection, or the broker refuses a connection or an output.
 func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string) error {
 	// The records are written until the workers have returned, and this Close
 	// comes after them.
@@ -95,9 +96,6 @@ func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string)
 			log.Printf("WARN op=store_close_failed err=%v", err)
 		}
 	}()
-	if err := store.Ping(ctx); err != nil {
-		log.Printf("WARN op=store_unavailable addr=%s effect=records stay in memory until it is back err=%v", env.RedisAddr, err)
-	}
 
 	output := connection(app, env, outputConnectionName)
 	output.Confirm = true
@@ -149,6 +147,14 @@ func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string)
 		return err
 	}
 	defer mon.Close()
+
+	// The definitions may have come before the last restart, and Redis alone has
+	// them then. A price packet handled without its definition is acknowledged
+	// and lost. The queue exists by now and keeps what arrives during the wait.
+	if err := store.WaitReady(ctx); err != nil {
+		in.Close()
+		return err
+	}
 
 	return p.Serve(ctx, in, func(ctx context.Context) (processor.Connection, error) {
 		next, err := rabbitmq.RedialConsumer(ctx, input, inputQueue(app))

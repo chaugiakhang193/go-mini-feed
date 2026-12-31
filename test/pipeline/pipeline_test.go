@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -148,6 +149,9 @@ func TestIntegrationStartUpFailureEndsTheProcess(t *testing.T) {
 		app.Multiplexer.Replicas = append(app.Multiplexer.Replicas, config.Replica{VHost: "/it-missing"})
 	})
 	refused := "RABBITMQ_PASSWORD=" + wrongPassword
+	// The Redis of the stack has no password and takes any.
+	locked := miniredis.RunT(t)
+	locked.RequireAuth("right-s3cr3t")
 
 	tests := []struct {
 		name    string
@@ -157,6 +161,7 @@ func TestIntegrationStartUpFailureEndsTheProcess(t *testing.T) {
 		want    string
 	}{
 		{"processor with a wrong password", "feed-processor", []string{"-config", s.appFile}, []string{refused}, "op=processor_failed err="},
+		{"processor with a wrong Redis password", "feed-processor", []string{"-config", s.appFile}, []string{"REDIS_ADDR=" + locked.Addr(), "REDIS_PASSWORD=" + wrongPassword}, "op=processor_failed err=redis "},
 		{"consumer with a wrong password", "feed-consumer", []string{"-config", s.appFile, "-board", boardKey}, []string{refused}, "op=consumer_failed err="},
 		{"gateway with a wrong password", "feed-gateway", []string{"-config", s.appFile, "-multicast", s.groupFile}, []string{refused}, "op=broker_connect_failed"},
 		{"gateway with a missing replica vhost", "feed-gateway", []string{"-config", missingReplica, "-multicast", s.groupFile}, nil, "role=replica err="},

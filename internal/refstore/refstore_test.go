@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -237,6 +239,149 @@ func TestLoadReportsARecordThatIsNoJSON(t *testing.T) {
 
 	assert.False(t, ok)
 	assert.ErrorContains(t, err, "decode MAIN:XX000000AAA1 from db 1")
+}
+
+// captureLog returns what the test logs. It may be read when nothing logs any
+// more.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &logged
+}
+
+// Every answer here describes a state that passes. The log has one line for
+// the start of the wait and one for its end.
+func TestWaitReadyOutlastsAServerThatIsNotReady(t *testing.T) {
+	logged := captureLog(t)
+	server := miniredis.RunT(t)
+	answers := []string{
+		"LOADING Redis is loading the dataset in memory",
+		"ERR max number of clients reached",
+		"MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.",
+		"BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+		"MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk.",
+	}
+	var pings atomic.Int32
+	server.Server().SetPreHook(func(c *miniserver.Peer, command string, _ ...string) bool {
+		if command != "PING" {
+			return false
+		}
+		n := int(pings.Add(1))
+		if n > len(answers) {
+			return false
+		}
+		c.WriteError(answers[n-1])
+		return true
+	})
+
+	require.NoError(t, open(t, server.Addr()).WaitReady(t.Context()))
+
+	assert.Equal(t, 1, strings.Count(logged.String(), "WARN op=store_waiting addr="+server.Addr()))
+	assert.Equal(t, 1, strings.Count(logged.String(), "op=store_ready addr="+server.Addr()+" attempts=6 "))
+	assert.Equal(t, 2, strings.Count(logged.String(), "\n"), "lines in the log")
+}
+
+func TestWaitReadyEndsWhenRedisRefuses(t *testing.T) {
+	const password, wrongPassword = "right-s3cr3t", "wrong-s3cr3t"
+	tests := []struct {
+		name     string
+		password string
+		prepare  func(*miniredis.Miniredis)
+		want     string
+	}{
+		{"a wrong password", wrongPassword, func(m *miniredis.Miniredis) { m.RequireAuth(password) }, "WRONGPASS"},
+		{"no password", "", func(m *miniredis.Miniredis) { m.RequireAuth(password) }, "NOAUTH"},
+		{"a database that does not exist", "", func(m *miniredis.Miniredis) {
+			m.Server().SetPreHook(func(c *miniserver.Peer, command string, args ...string) bool {
+				if command != "SELECT" || args[0] != "2" {
+					return false
+				}
+				c.WriteError("ERR DB index is out of range")
+				return true
+			})
+		}, "db 2: "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logged := captureLog(t)
+			server := miniredis.RunT(t)
+			tt.prepare(server)
+			s := Open(Config{Addr: server.Addr(), Password: tt.password, DefinitionDB: 1, DayDB: 2})
+			t.Cleanup(func() { _ = s.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			err := s.WaitReady(ctx)
+
+			require.ErrorContains(t, err, "redis "+server.Addr()+": ")
+			assert.ErrorContains(t, err, tt.want)
+			assert.Empty(t, logged.String())
+			assert.NotContains(t, err.Error(), "s3cr3t")
+		})
+	}
+}
+
+// writerFunc is an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+func TestWaitReadyEndsWithTheContext(t *testing.T) {
+	listen := func(t *testing.T) net.Listener {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+		return listener
+	}
+	tests := []struct {
+		name string
+		// hold returns the address of a server that is not ready and calls
+		// reached when WaitReady waits for it.
+		hold func(t *testing.T, reached func()) (addr string)
+	}{
+		{"between two attempts", func(t *testing.T, reached func()) string {
+			log.SetOutput(writerFunc(func(b []byte) (int, error) {
+				reached()
+				return len(b), nil
+			}))
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			listener := listen(t)
+			listener.Close()
+			return listener.Addr().String()
+		}},
+		{"during a call to a server that never answers", func(t *testing.T, reached func()) string {
+			listener := listen(t)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				reached()
+				_, _ = io.Copy(io.Discard, conn) // until the client closes
+				conn.Close()
+			}()
+			return listener.Addr().String()
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := open(t, tt.hold(t, cancel))
+			result := make(chan error, 1)
+
+			go func() { result <- s.WaitReady(ctx) }()
+
+			select {
+			case err := <-result:
+				assert.Equal(t, context.Canceled, err)
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "WaitReady goes on after the end of ctx")
+			}
+		})
+	}
 }
 
 // The records of an outage are written when Redis is back, in their latest

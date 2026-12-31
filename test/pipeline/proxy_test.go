@@ -11,10 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// proxy forwards TCP connections to RabbitMQ. A program that connects through
-// it can lose the broker while the containers keep running.
+// proxy forwards TCP connections to RabbitMQ or Redis. A program that connects
+// through it can lose the server while the containers keep running.
 type proxy struct {
-	broker   string
+	server   string
 	listener net.Listener
 
 	mu    sync.Mutex
@@ -25,9 +25,9 @@ type proxy struct {
 	asked   chan struct{}
 }
 
-// proxied is one connection of a program and the one to the broker behind it.
+// proxied is one connection of a program and the one to the server behind it.
 type proxied struct {
-	program, broker net.Conn
+	program, server net.Conn
 
 	mu    sync.Mutex
 	muted bool
@@ -36,12 +36,20 @@ type proxied struct {
 // proxy starts a proxy in front of the broker of the stack.
 func (s *stack) proxy(t *testing.T) *proxy {
 	t.Helper()
+	return startProxy(t, net.JoinHostPort(s.env.RabbitMQHost, strconv.Itoa(s.env.RabbitMQPort)))
+}
+
+// redisProxy starts a proxy in front of the Redis of the stack.
+func (s *stack) redisProxy(t *testing.T) *proxy {
+	t.Helper()
+	return startProxy(t, s.env.RedisAddr)
+}
+
+func startProxy(t *testing.T, server string) *proxy {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	p := &proxy{
-		broker:   net.JoinHostPort(s.env.RabbitMQHost, strconv.Itoa(s.env.RabbitMQPort)),
-		listener: listener,
-	}
+	p := &proxy{server: server, listener: listener}
 	go p.accept()
 	t.Cleanup(func() {
 		listener.Close()
@@ -50,11 +58,14 @@ func (s *stack) proxy(t *testing.T) *proxy {
 	return p
 }
 
-// env returns the variables that lead a program to the proxy.
+// env returns the variables that lead a program to a proxy of RabbitMQ.
 func (p *proxy) env() []string {
 	addr := p.listener.Addr().(*net.TCPAddr)
 	return []string{"RABBITMQ_HOST=" + addr.IP.String(), "RABBITMQ_PORT=" + strconv.Itoa(addr.Port)}
 }
+
+// redisEnv returns the variable that leads a program to a proxy of Redis.
+func (p *proxy) redisEnv() []string { return []string{"REDIS_ADDR=" + p.listener.Addr().String()} }
 
 // setDown closes every connection and turns new ones away until
 // setDown(false).
@@ -69,8 +80,8 @@ func (p *proxy) setDown(down bool) {
 	}
 }
 
-// mute drops everything the broker sends on the i-th connection from now on.
-// What the program sends still reaches the broker.
+// mute drops everything the server sends on the i-th connection from now on.
+// What the program sends still reaches the server.
 func (p *proxy) mute(t *testing.T, i int) {
 	t.Helper()
 	p.mu.Lock()
@@ -80,7 +91,7 @@ func (p *proxy) mute(t *testing.T, i int) {
 }
 
 // muteAt mutes the connection on which the program sends text, before the
-// broker can answer. The returned channel is closed then.
+// server can answer. The returned channel is closed then.
 func (p *proxy) muteAt(text string) <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -100,12 +111,12 @@ func (p *proxy) accept() {
 
 // serve copies both directions until one side closes, and then closes both.
 func (p *proxy) serve(program net.Conn) {
-	broker, err := net.Dial("tcp", p.broker)
+	server, err := net.Dial("tcp", p.server)
 	if err != nil {
 		program.Close()
 		return
 	}
-	c := &proxied{program: program, broker: broker}
+	c := &proxied{program: program, server: server}
 	defer c.close()
 	if !p.add(c) {
 		return
@@ -114,7 +125,7 @@ func (p *proxy) serve(program net.Conn) {
 		defer c.close()
 		_, _ = io.Copy(requests{p, c}, program)
 	}()
-	_, _ = io.Copy(c, broker)
+	_, _ = io.Copy(c, server)
 }
 
 // add returns false while the proxy is down.
@@ -142,7 +153,7 @@ func (r requests) Write(b []byte) (int, error) {
 		close(r.proxy.asked)
 	}
 	r.proxy.mu.Unlock()
-	return r.conn.broker.Write(b)
+	return r.conn.server.Write(b)
 }
 
 func (c *proxied) mute() {
@@ -151,7 +162,7 @@ func (c *proxied) mute() {
 	c.muted = true
 }
 
-// Write passes on what the broker has sent.
+// Write passes on what the server has sent.
 func (c *proxied) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -163,5 +174,5 @@ func (c *proxied) Write(b []byte) (int, error) {
 
 func (c *proxied) close() {
 	c.program.Close()
-	c.broker.Close()
+	c.server.Close()
 }
