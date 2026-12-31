@@ -8,8 +8,8 @@ help: ## List available targets
 up: ## Start RabbitMQ and Redis, wait until healthy
 	$(COMPOSE) up -d --wait
 
-down: ## Stop and remove the containers
-	$(COMPOSE) down
+down: ## Stop and remove the containers and their volumes
+	$(COMPOSE) down -v
 
 ps: ## Show container status
 	$(COMPOSE) ps

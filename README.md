@@ -163,7 +163,7 @@ make smoke     # vhosts, the dev user and Redis answer
 make config    # load and print the gateway configuration
 make race      # unit tests with the race detector
 make itest     # integration tests against the running stack, with multicast on this host
-make down
+make down      # removes the containers and their data
 ```
 
 RabbitMQ listens on `localhost:5673` with its management UI at `http://localhost:15673`, and Redis on
