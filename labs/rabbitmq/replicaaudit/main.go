@@ -33,6 +33,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
@@ -44,7 +45,9 @@ func main() {
 	phase := flag.String("phase", "", "setup or audit")
 	configPath := flag.String("config", "configs/config.yaml", "gateway configuration that names the vhosts and the raw exchange")
 	idle := flag.Duration("idle", 2*time.Second, "stop reading a queue once no message has arrived for this long")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	app, err := config.LoadApp(*configPath)
 	if err != nil {

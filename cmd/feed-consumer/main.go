@@ -19,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker/rabbitmq"
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/relay"
 )
@@ -34,7 +35,9 @@ func main() {
 	envFile := flag.String("env-file", ".env", "optional dotenv file loaded into the environment")
 	board := flag.String("board", "", "routing key of the only board to relay (default all boards)")
 	channel := flag.String("channel", "match", "Redis channel to publish on")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	// Variables already set in the environment win over the file.
 	if err := godotenv.Load(*envFile); err != nil && !errors.Is(err, fs.ErrNotExist) {

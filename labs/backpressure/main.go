@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/internal/gateway"
 	"github.com/chaugiakhang193/go-mini-feed/internal/multicast"
 )
@@ -97,7 +98,9 @@ func main() {
 	flag.IntVar(&o.rcvbuf, "rcvbuf", 65536, "receive buffer requested for the socket, in bytes")
 	flag.DurationVar(&o.drain, "drain", 3*time.Second, "time the publisher gets to send what is queued at the stop")
 	flag.DurationVar(&o.stopAfter, "stop-after", 2*time.Second, "when the stop scenario stops the gateway")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	if err := o.validate(); err != nil {
 		log.Fatal(err)

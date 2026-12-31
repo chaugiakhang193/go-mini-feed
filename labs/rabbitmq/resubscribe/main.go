@@ -32,6 +32,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -52,7 +53,9 @@ const (
 func main() {
 	count := flag.Int("n", 100, "messages before the cut and again after it")
 	outage := flag.Duration("outage", time.Second, "how long the consumer is cut off")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 	if *count <= 0 {
 		log.Fatal("-n must be positive")
 	}

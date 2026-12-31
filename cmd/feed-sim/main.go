@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/sim"
 )
@@ -66,7 +67,9 @@ func main() {
 	flag.Float64Var(&o.dup, "dup", o.dup, "probability that a packet is delivered twice, 0..1")
 	flag.Float64Var(&o.reorder, "reorder", o.reorder, "probability that a packet arrives behind the next one, 0..1")
 	flag.BoolVar(&o.timeOnly, "time-only", o.timeOnly, "send TransactTime (tag 60) without its date")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	if err := o.validate(); err != nil {
 		log.Fatal(err)

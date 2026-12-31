@@ -23,6 +23,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -49,7 +50,9 @@ var targets = []target{
 func main() {
 	phase := flag.String("phase", "", "publish or count")
 	n := flag.Int("n", 100, "messages per queue")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	conn, err := rmqlab.Dial()
 	if err != nil {

@@ -26,6 +26,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -52,7 +53,9 @@ func main() {
 	ttl := flag.Duration("ttl", 2*time.Second, "xdeath: wait between two tries")
 	limit := flag.Int("limit", 3, "limit: x-delivery-limit of the quorum queue")
 	giveUp := flag.Int("give-up", 10, "limit: deliveries after which the run acks the message and stops")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	conn, err := rmqlab.Dial()
 	if err != nil {

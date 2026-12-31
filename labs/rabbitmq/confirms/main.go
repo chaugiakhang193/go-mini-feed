@@ -23,6 +23,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -37,7 +38,9 @@ const (
 
 func main() {
 	n := flag.Int("n", 1000, "messages per throughput run")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	conn, err := rmqlab.Dial()
 	if err != nil {

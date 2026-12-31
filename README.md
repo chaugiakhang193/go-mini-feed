@@ -598,6 +598,7 @@ cmd/feed-sim/              exchange simulator: flags, UDP sockets, shutdown on C
 internal/broker/           the Broker interface the binaries publish through
 internal/broker/multiplexer/  primary and replica publishers
 internal/broker/rabbitmq/  RabbitMQ client: durable topic exchanges, publish, reconnect with backoff, consumer
+internal/cli/              reads the command line of the programs, which takes flags only
 internal/config/           YAML + environment loading and validation
 internal/gateway/          one publisher for all listeners: routing, drain on shutdown
 internal/instrument/       per instrument state: definition, book, totals; FIX packets to JSON messages
@@ -611,6 +612,7 @@ internal/refstore/         Redis persistence for instrument definitions and day 
 internal/relay/            validates, deduplicates and forwards trades
 internal/sim/              synthetic market: instruments, packets, order books, trades, scenarios, network faults
 pkg/feed/                  JSON messages the processor publishes, importable by consumers
+test/args/                 programs with flags refuse any other argument
 test/pipeline/             one tick through the four programs, against the local stack
 labs/rabbitmq/             RabbitMQ experiments, one program each
 labs/fixtraps/             deliberate FIX parsing mistakes next to the correct decoder

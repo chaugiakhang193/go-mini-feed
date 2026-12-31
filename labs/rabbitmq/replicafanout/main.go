@@ -32,6 +32,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -52,7 +53,9 @@ func main() {
 	count := flag.Int("count", 5000, "messages of one run")
 	rate := flag.Int("rate", 1000, "messages per second of the paced runs")
 	limit := flag.Int("limit", 1000, "messages in flight in the order scenario")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 	if *count <= 0 || *rate <= 0 || *limit <= 0 {
 		log.Fatal("-count, -rate and -limit must be positive")
 	}

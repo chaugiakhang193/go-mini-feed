@@ -40,6 +40,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -66,7 +67,9 @@ const (
 func main() {
 	count := flag.Int("count", 300, "messages for each publisher during the alarm")
 	window := flag.Duration("window", 3*time.Second, "time over which the messages are due")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 	if *count <= 0 || *window <= 0 {
 		log.Fatal("-count and -window must be positive")
 	}

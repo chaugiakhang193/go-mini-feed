@@ -35,6 +35,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -52,7 +53,9 @@ func main() {
 	buffer := flag.Int("buffer", 1000, "deliveries each lane can hold")
 	prefetch := flag.Int("prefetch", 5000, "unacknowledged deliveries the broker may push")
 	idle := flag.Duration("idle", 2*time.Second, "stop once no delivery has arrived for this long")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	conn, err := rmqlab.Dial()
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -36,7 +37,9 @@ func main() {
 	goodCount := flag.Int("good", 1000, "messages behind them")
 	prefetch := flag.Int("prefetch", 10, "unacknowledged messages the consumer may hold")
 	limit := flag.Duration("for", 3*time.Second, "longest time of one run")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	conn, err := rmqlab.Dial()
 	if err != nil {

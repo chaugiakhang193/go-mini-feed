@@ -35,6 +35,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -64,7 +65,9 @@ func main() {
 	scenario := flag.String("scenario", "outage", "outage or leak")
 	outage := flag.Duration("outage", 2*time.Second, "how long the outage scenario cuts the connection")
 	count := flag.Int("n", 20, "channel errors in the leak scenario")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	var err error
 	switch *scenario {

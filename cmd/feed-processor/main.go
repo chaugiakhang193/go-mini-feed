@@ -20,6 +20,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker/rabbitmq"
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
 	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
@@ -44,7 +45,9 @@ func main() {
 	configPath := flag.String("config", "configs/config.yaml", "application config (structure file)")
 	envFile := flag.String("env-file", ".env", "optional dotenv file loaded into the environment")
 	httpAddr := flag.String("http", "127.0.0.1:9465", "address of /metrics and /health")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	// Variables already set in the environment win over the file.
 	if err := godotenv.Load(*envFile); err != nil && !errors.Is(err, fs.ErrNotExist) {

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
 )
@@ -55,7 +56,9 @@ func main() {
 	multicastPath := flag.String("multicast", "configs/multicast/demo.yaml", "multicast group file")
 	transport := flag.String("transport", transportMulticast, "multicast (join the groups of the file) or unicast (listen on 127.0.0.1, same ports)")
 	count := flag.Int("count", 0, "exit after this many packets, 0 for no limit")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 
 	if *transport != transportMulticast && *transport != transportUnicast {
 		log.Fatalf("-transport %q: want %s or %s", *transport, transportMulticast, transportUnicast)

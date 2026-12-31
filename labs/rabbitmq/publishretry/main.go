@@ -32,6 +32,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/chaugiakhang193/go-mini-feed/internal/cli"
 	"github.com/chaugiakhang193/go-mini-feed/labs/rabbitmq/internal/rmqlab"
 )
 
@@ -61,7 +62,9 @@ func main() {
 	rate := flag.Int("rate", 250, "messages per second")
 	outage := flag.Duration("outage", 2*time.Second, "how long the connection is cut, starting after a quarter of the messages")
 	short := flag.Int("short", 100, "room in the short queue")
-	flag.Parse()
+	if err := cli.Parse(); err != nil {
+		log.Fatal(err)
+	}
 	if *count <= 0 || *rate <= 0 || *short <= 0 {
 		log.Fatal("-count, -rate and -short must be positive")
 	}
