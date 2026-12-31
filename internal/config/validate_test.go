@@ -260,6 +260,19 @@ func TestAppValidateChecksEveryBoardKey(t *testing.T) {
 		"processor.board_keys.PT is 256 bytes, the limit is 255")
 }
 
+// The prefetch count of basic.qos is a 16-bit field. 65536 would reach the
+// broker as 0, which sets no limit.
+func TestAppValidatePrefetchFitsBasicQos(t *testing.T) {
+	app, err := LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+
+	app.RabbitMQ.Prefetch = 65535
+	assert.NoError(t, app.Validate())
+
+	app.RabbitMQ.Prefetch = 65536
+	assert.EqualError(t, app.Validate(), "rabbitmq.prefetch must be <= 65535, got 65536")
+}
+
 func setRedisDB(t *testing.T, app *App, key string, db int) {
 	t.Helper()
 	switch key {

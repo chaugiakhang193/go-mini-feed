@@ -3,9 +3,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // LoadEnv reads the environment configuration from the process environment.
@@ -39,6 +41,13 @@ func LoadEnv() (*Env, error) {
 		}
 	}
 
+	// go-redis dials a value that starts with "/" as a Unix socket. The value is
+	// left out of the message, since a redis:// URL would put its password in
+	// the log.
+	if addr := env.RedisAddr; addr != "" && !strings.HasPrefix(addr, "/") && !isHostPort(addr) {
+		errs = append(errs, errors.New("REDIS_ADDR is not a host:port address with a port from 1 to 65535"))
+	}
+
 	if ip := env.ServerIPAddress; ip != "" {
 		addr, err := netip.ParseAddr(ip)
 		if err != nil || !addr.Is4() {
@@ -50,4 +59,15 @@ func LoadEnv() (*Env, error) {
 		return nil, err
 	}
 	return env, nil
+}
+
+// isHostPort reports whether addr is a host and a port number. An empty host
+// stands for the local machine.
+func isHostPort(addr string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n > 0
 }

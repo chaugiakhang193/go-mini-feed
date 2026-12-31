@@ -81,3 +81,50 @@ func TestLoadEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadEnvRedisAddr(t *testing.T) {
+	// A bad value is not quoted back, since a redis:// URL would put its
+	// password in the log.
+	const invalid = "REDIS_ADDR is not a host:port address with a port from 1 to 65535"
+	tests := []struct {
+		addr  string
+		valid bool
+	}{
+		{addr: "localhost:6381", valid: true},
+		{addr: "[2001:db8::1]:6379", valid: true},
+		{addr: ":6379", valid: true},
+		// go-redis dials a path as a Unix socket.
+		{addr: "/run/redis/redis.sock", valid: true},
+		{addr: "localhost"},
+		{addr: "localhost:"},
+		{addr: "localhost:0"},
+		{addr: "localhost:65536"},
+		{addr: "localhost:63x1"},
+		{addr: "2001:db8::1"},
+		{addr: "redis://:s3cr3t@localhost:6379"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv("REDIS_ADDR", tt.addr)
+
+			env, err := LoadEnv()
+			if tt.valid {
+				require.NoError(t, err)
+				assert.Equal(t, tt.addr, env.RedisAddr)
+				return
+			}
+			assert.EqualError(t, err, invalid)
+		})
+	}
+}
+
+func TestLoadEnvReportsAnEmptyRedisAddrOnce(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("REDIS_ADDR", "")
+
+	_, err := LoadEnv()
+
+	assert.EqualError(t, err, "REDIS_ADDR is required")
+}

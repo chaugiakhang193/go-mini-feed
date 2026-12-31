@@ -13,6 +13,10 @@ import (
 // Exchange names and routing keys use this format with a one-byte length.
 const maxShortString = 255
 
+// maxPrefetch is the largest prefetch count of basic.qos, a 16-bit field in
+// AMQP 0-9-1. amqp091-go v1.15.0 truncates a larger int to 16 bits.
+const maxPrefetch = 65535
+
 // namePattern is the form of a market or a group name. Both become part of
 // file paths and log keys.
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -44,6 +48,9 @@ func (a *App) Validate() error {
 	nonEmpty("rabbitmq.exchanges.bid_offer", a.RabbitMQ.Exchanges.BidOffer)
 	nonEmpty("rabbitmq.input_queue", a.RabbitMQ.InputQueue)
 	positive("rabbitmq.prefetch", a.RabbitMQ.Prefetch)
+	if a.RabbitMQ.Prefetch > maxPrefetch {
+		errs = append(errs, fmt.Errorf("rabbitmq.prefetch must be <= %d, got %d", maxPrefetch, a.RabbitMQ.Prefetch))
+	}
 
 	if a.Multiplexer.Enabled {
 		positive("multiplexer.queue_size", a.Multiplexer.QueueSize)
