@@ -51,8 +51,8 @@ type Tracker struct {
 	now     func() time.Time
 }
 
-// NewTracker returns a Tracker that knows what is in store. With a nil store
-// it starts empty and keeps its records in memory only.
+// NewTracker returns a Tracker that asks store for an instrument it does not
+// know. With a nil store it keeps its records in memory only.
 func NewTracker(topics Topics, store Store) *Tracker {
 	if store == nil {
 		store = noStore{}
@@ -65,6 +65,10 @@ func NewTracker(topics Topics, store Store) *Tracker {
 		now:     time.Now,
 	}
 }
+
+// Restore gives the Tracker a record from an earlier run. It must be called
+// before the first packet.
+func (t *Tracker) Restore(key Key, r Record) { t.known[key] = &r }
 
 // Define handles a 35=d packet. It publishes nothing. The exchange sends one
 // definition per instrument and board before the day starts. A newer

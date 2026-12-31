@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,8 +28,12 @@ const (
 	// at most for a lookup.
 	callTimeout = 500 * time.Millisecond
 
-	// waitInterval is the pause between two attempts of WaitReady.
+	// waitInterval is the pause between two attempts of LoadAll.
 	waitInterval = 500 * time.Millisecond
+
+	// pageSize is how many keys LoadAll asks for at a time. The records of a
+	// page come in one answer per database.
+	pageSize = 200
 
 	// expiry is longer than a trading day and shorter than the time from one
 	// day to the next. Totals of yesterday are gone when the market opens.
@@ -150,28 +155,40 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
-// WaitReady returns nil once Redis answers for both databases. It tries again
-// for as long as Redis is down, hangs or loads its data, and logs only the
-// first failure. It returns an error when Redis refuses the connection, for a
-// wrong password for example, and the error of ctx when ctx ends first. The
-// error never contains the password.
-func (s *Store) WaitReady(ctx context.Context) error {
+// LoadAll waits until Redis answers for both databases and returns every
+// record in it. It tries again for as long as Redis is down, hangs or loads its
+// data, and logs only the first failure. When Redis goes away in between, the
+// next attempt reads everything again. LoadAll returns an error when Redis
+// refuses the connection, for a wrong password for example, and the error of
+// ctx when ctx ends first. The error never contains the password.
+//
+// A record that Load cannot decode is left out. LoadAll logs the first one and
+// how many there are.
+func (s *Store) LoadAll(ctx context.Context) (map[instrument.Key]instrument.Record, error) {
 	addr, start := s.definitions.Options().Addr, time.Now()
 	for attempt := 1; ; attempt++ {
 		err := s.Ping(ctx)
 		if err == nil {
-			log.Printf("op=store_ready addr=%s attempts=%d ms=%d", addr, attempt, time.Since(start).Milliseconds())
-			return nil
+			begin := time.Now()
+			var all contents
+			if all, err = s.readAll(ctx); err == nil {
+				log.Printf("op=store_ready addr=%s attempts=%d ms=%d", addr, attempt, time.Since(start).Milliseconds())
+				if all.broken > 0 {
+					log.Printf("WARN op=records_left_out count=%d first_err=%v", all.broken, all.firstErr)
+				}
+				log.Printf("op=records_loaded instruments=%d ms=%d", len(all.records), time.Since(begin).Milliseconds())
+				return all.records, nil
+			}
 		}
 		if refused(err) {
-			return fmt.Errorf("redis %s: %w", addr, err)
+			return nil, fmt.Errorf("redis %s: %w", addr, err)
 		}
 		if attempt == 1 {
 			log.Printf("WARN op=store_waiting addr=%s effect=no messages are received until Redis answers err=%v", addr, err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(waitInterval):
 		}
 	}
@@ -190,6 +207,93 @@ func refused(err error) bool {
 		!redis.HasErrorPrefix(err, "BUSY ") && !redis.HasErrorPrefix(err, "MISCONF ")
 }
 
+// contents is what readAll finds.
+type contents struct {
+	records map[instrument.Key]instrument.Record
+	// broken counts the records that cannot be decoded.
+	broken   int
+	firstErr error
+}
+
+// readAll reads both databases in pages. SCAN lets other clients of Redis in
+// between the pages, which KEYS does not.
+func (s *Store) readAll(ctx context.Context) (contents, error) {
+	all := contents{records: make(map[instrument.Key]instrument.Record)}
+	var cursor uint64
+	for {
+		keys, next, err := s.definitions.Scan(ctx, cursor, "", pageSize).Result()
+		if err != nil {
+			return contents{}, fmt.Errorf("scan db %d: %w", s.definitions.Options().DB, err)
+		}
+		if len(keys) > 0 {
+			if err := s.readPage(ctx, keys, &all); err != nil {
+				return contents{}, err
+			}
+		}
+		if next == 0 {
+			return all, nil
+		}
+		cursor = next
+	}
+}
+
+// readPage adds the records of keys to all.
+func (s *Store) readPage(ctx context.Context, keys []string, all *contents) error {
+	definitions, err := s.definitions.MGet(ctx, keys...).Result()
+	if err != nil {
+		return fmt.Errorf("read %d records from db %d: %w", len(keys), s.definitions.Options().DB, err)
+	}
+	days, err := s.days.MGet(ctx, keys...).Result()
+	if err != nil {
+		return fmt.Errorf("read %d records from db %d: %w", len(keys), s.days.Options().DB, err)
+	}
+	for i, k := range keys {
+		key, r, err := s.decodeRecord(k, definitions[i], days[i])
+		if err != nil {
+			all.broken++
+			if all.firstErr == nil {
+				all.firstErr = err
+			}
+			continue
+		}
+		all.records[key] = r
+	}
+	return nil
+}
+
+// decodeRecord decodes the answers of MGET for the key k. An answer is nil
+// when the database has no string under the key.
+func (s *Store) decodeRecord(k string, definition, day any) (instrument.Key, instrument.Record, error) {
+	board, securityID, ok := strings.Cut(k, ":")
+	if !ok {
+		return instrument.Key{}, instrument.Record{}, fmt.Errorf("key %q in db %d has no board", k, s.definitions.Options().DB)
+	}
+	var d instrument.Definition
+	text, ok := definition.(string)
+	if !ok {
+		return instrument.Key{}, instrument.Record{}, fmt.Errorf("no string under %s in db %d", k, s.definitions.Options().DB)
+	}
+	if err := decode(s.definitions, k, []byte(text), &d); err != nil {
+		return instrument.Key{}, instrument.Record{}, err
+	}
+	var saved savedDay
+	if text, ok := day.(string); ok {
+		if err := decode(s.days, k, []byte(text), &saved); err != nil {
+			return instrument.Key{}, instrument.Record{}, err
+		}
+	}
+	return instrument.Key{SecurityID: securityID, Board: board}, newRecord(d, saved), nil
+}
+
+// newRecord leaves out a day that belongs to another definition.
+func newRecord(definition instrument.Definition, day savedDay) instrument.Record {
+	r := instrument.Record{Definition: definition}
+	if day.DefinedAt.Equal(definition.SentAt) {
+		r.Day = day.Day
+	}
+	return r
+}
+
 // Load reads the record of key. A day that belongs to another definition is
 // left out.
 func (s *Store) Load(key instrument.Key) (instrument.Record, bool) {
@@ -202,20 +306,16 @@ func (s *Store) load(key instrument.Key) (instrument.Record, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 
-	var r instrument.Record
-	ok, err := get(ctx, s.definitions, redisKey(key), &r.Definition)
+	var definition instrument.Definition
+	ok, err := get(ctx, s.definitions, redisKey(key), &definition)
 	if err != nil || !ok {
 		return instrument.Record{}, false, err
 	}
 	var day savedDay
-	ok, err = get(ctx, s.days, redisKey(key), &day)
-	if err != nil {
+	if _, err = get(ctx, s.days, redisKey(key), &day); err != nil {
 		return instrument.Record{}, false, err
 	}
-	if ok && day.DefinedAt.Equal(r.Definition.SentAt) {
-		r.Day = day.Day
-	}
-	return r, true, nil
+	return newRecord(definition, day), true, nil
 }
 
 func get(ctx context.Context, db *redis.Client, key string, out any) (bool, error) {
@@ -226,10 +326,18 @@ func get(ctx context.Context, db *redis.Client, key string, out any) (bool, erro
 	if err != nil {
 		return false, fmt.Errorf("read %s from db %d: %w", key, db.Options().DB, err)
 	}
-	if err := json.Unmarshal(value, out); err != nil {
-		return false, fmt.Errorf("decode %s from db %d: %w", key, db.Options().DB, err)
+	if err := decode(db, key, value, out); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+// decode decodes the value that db has under key.
+func decode(db *redis.Client, key string, value []byte, out any) error {
+	if err := json.Unmarshal(value, out); err != nil {
+		return fmt.Errorf("decode %s from db %d: %w", key, db.Options().DB, err)
+	}
+	return nil
 }
 
 func redisKey(k instrument.Key) string { return k.Board + ":" + k.SecurityID }

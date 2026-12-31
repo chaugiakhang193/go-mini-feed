@@ -3,7 +3,7 @@
 // message on the partition of its instrument, publishes the trades and the
 // quotes and then acknowledges the message. It keeps what it knows about the
 // instruments in Redis and continues from there after a restart. It receives no
-// message before Redis answers.
+// message before it has read them.
 package main
 
 import (
@@ -26,6 +26,7 @@ import (
 	"github.com/chaugiakhang193/go-mini-feed/internal/fix"
 	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
 	"github.com/chaugiakhang193/go-mini-feed/internal/monitor"
+	"github.com/chaugiakhang193/go-mini-feed/internal/partition"
 	"github.com/chaugiakhang193/go-mini-feed/internal/processor"
 	"github.com/chaugiakhang193/go-mini-feed/internal/refstore"
 )
@@ -127,11 +128,12 @@ func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string)
 			app.RabbitMQ.Prefetch, app.Processor.PartitionBuffer)
 	}
 
+	trackers := newTrackers(app, store)
 	p := processor.New(processor.Config{
 		Partitions:      app.Processor.Partitions,
 		PartitionBuffer: app.Processor.PartitionBuffer,
 		DrainTimeout:    drainTimeout,
-		NewHandlers:     func(int) map[string]processor.Handler { return handlers(app, store) },
+		NewHandlers:     func(i int) map[string]processor.Handler { return handlers(trackers[i]) },
 	})
 
 	// While the processor subscribes again, current is still the lost consumer
@@ -151,10 +153,13 @@ func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string)
 	// The definitions may have come before the last restart, and Redis alone has
 	// them then. A price packet handled without its definition is acknowledged
 	// and lost. The queue exists by now and keeps what arrives during the wait.
-	if err := store.WaitReady(ctx); err != nil {
+	// With every record in memory Redis may go away after that.
+	records, err := store.LoadAll(ctx)
+	if err != nil {
 		in.Close()
 		return err
 	}
+	restore(trackers, records)
 
 	return p.Serve(ctx, in, func(ctx context.Context) (processor.Connection, error) {
 		next, err := rabbitmq.RedialConsumer(ctx, input, inputQueue(app))
@@ -166,14 +171,29 @@ func run(ctx context.Context, app *config.App, env *config.Env, httpAddr string)
 	}, out)
 }
 
-// handlers returns the handlers of one partition. They share a Tracker of
-// their own. The Trackers of all partitions share store.
-func handlers(app *config.App, store instrument.Store) map[string]processor.Handler {
-	tracker := instrument.NewTracker(instrument.Topics{
-		Trades:    app.RabbitMQ.Exchanges.Matched,
-		Quotes:    app.RabbitMQ.Exchanges.BidOffer,
-		BoardKeys: app.Processor.BoardKeys,
-	}, store)
+// newTrackers returns one Tracker per partition. They share store.
+func newTrackers(app *config.App, store instrument.Store) []*instrument.Tracker {
+	trackers := make([]*instrument.Tracker, app.Processor.Partitions)
+	for i := range trackers {
+		trackers[i] = instrument.NewTracker(instrument.Topics{
+			Trades:    app.RabbitMQ.Exchanges.Matched,
+			Quotes:    app.RabbitMQ.Exchanges.BidOffer,
+			BoardKeys: app.Processor.BoardKeys,
+		}, store)
+	}
+	return trackers
+}
+
+// restore gives each record to the Tracker of the partition that gets the
+// packets of the instrument.
+func restore(trackers []*instrument.Tracker, records map[instrument.Key]instrument.Record) {
+	for key, r := range records {
+		trackers[partition.Index([]byte(key.SecurityID), len(trackers))].Restore(key, r)
+	}
+}
+
+// handlers returns the handlers of one partition. They share tracker.
+func handlers(tracker *instrument.Tracker) map[string]processor.Handler {
 	return map[string]processor.Handler{
 		fix.MsgSecurityDefinition: tracker.Define,
 		fix.MsgIncrementalRefresh: tracker.Refresh,

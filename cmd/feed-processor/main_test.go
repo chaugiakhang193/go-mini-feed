@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/chaugiakhang193/go-mini-feed/internal/broker"
 	"github.com/chaugiakhang193/go-mini-feed/internal/config"
+	"github.com/chaugiakhang193/go-mini-feed/internal/instrument"
 	"github.com/chaugiakhang193/go-mini-feed/internal/processor"
 	"github.com/chaugiakhang193/go-mini-feed/internal/sim"
 	"github.com/chaugiakhang193/go-mini-feed/pkg/feed"
@@ -76,9 +78,10 @@ func TestHandlersWithTheRepositoryConfig(t *testing.T) {
 		sim.Fill{Price: 25000, Size: 100, TotalVolume: 100, TotalValue: 2_500_000}))
 	out := &published{}
 
+	trackers := newTrackers(app, nil)
 	p := processor.New(processor.Config{
-		Partitions: 16, PartitionBuffer: 10, DrainTimeout: 5 * time.Second,
-		NewHandlers: func(int) map[string]processor.Handler { return handlers(app, nil) },
+		Partitions: len(trackers), PartitionBuffer: 10, DrainTimeout: 5 * time.Second,
+		NewHandlers: func(i int) map[string]processor.Handler { return handlers(trackers[i]) },
 	})
 
 	require.NoError(t, p.Serve(context.Background(), src, nil, out))
@@ -93,6 +96,37 @@ func TestHandlersWithTheRepositoryConfig(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.envelopes[1].Body, &trade))
 	assert.Equal(t, "AAA", trade.Symbol)
 	assert.Equal(t, feed.SideBuy, trade.Side)
+}
+
+// A packet reaches the Tracker that has the record of its instrument.
+func TestRestoreFollowsThePartitions(t *testing.T) {
+	app, err := config.LoadApp("../../configs/config.yaml")
+	require.NoError(t, err)
+	instruments, err := sim.Instruments(26, rand.New(rand.NewPCG(1, 0)))
+	require.NoError(t, err)
+	at := time.Date(2026, 3, 2, 2, 15, 30, 0, time.UTC)
+	records := make(map[instrument.Key]instrument.Record)
+	var src messages
+	for _, in := range instruments {
+		records[instrument.Key{SecurityID: in.SecurityID, Board: "MAIN"}] = instrument.Record{
+			Definition: instrument.Definition{Symbol: in.Symbol, SentAt: at},
+		}
+		book, err := sim.OrderBook(sim.Header{Seq: 1, SendingTime: at}, in.SecurityID, at,
+			[]sim.Level{{Price: in.Low, Size: 100}}, []sim.Level{{Price: in.High, Size: 100}})
+		require.NoError(t, err)
+		src = append(src, broker.Message{Body: book, Settler: &acks{}})
+	}
+	trackers := newTrackers(app, nil)
+	p := processor.New(processor.Config{
+		Partitions: len(trackers), PartitionBuffer: len(src), DrainTimeout: 5 * time.Second,
+		NewHandlers: func(i int) map[string]processor.Handler { return handlers(trackers[i]) },
+	})
+
+	restore(trackers, records)
+	require.NoError(t, p.Serve(t.Context(), src, nil, &published{}))
+
+	assert.Equal(t, uint64(len(instruments)), p.Stats().Published)
+	assert.Empty(t, p.Stats().Dropped)
 }
 
 // The wait for Redis comes after the connection to the broker. With both down

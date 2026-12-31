@@ -71,7 +71,8 @@ RabbitMQ  (vhost /lab)
 ┌─ PROCESSOR — process feed-processor
 │
 │ start-up: declare the output exchanges and the input queue → register handlers → serve /metrics and /health
-│           → wait until Redis answers → start 16 partitions, one worker goroutine each → start consuming
+│           → wait until Redis answers → read every record from Redis into memory
+│           → start 16 partitions, one worker goroutine each → start consuming
 │
 │  consumer goroutine  (exactly one, manual acknowledgements)
 │        │ every delivery carries its own ack / nack, which the worker calls later
@@ -291,9 +292,9 @@ curl -s localhost:9465/health       # {"status":"ok"}
 
 `/health` answers 503 while a connection to the broker is gone, the processor has no active input subscription, or
 the broker [blocks publishers](https://www.rabbitmq.com/docs/connection-blocked). It names the affected component. The
-processor subscribes after Redis has answered, and `/health` answers 503 for `input` until then. A Redis that goes away
-later does not change `/health`, since the processor goes on from memory. The replicas are not part of it either, since
-the gateway never waits for them.
+processor subscribes after it has read its records from Redis, and `/health` answers 503 for `input` until then. A
+Redis that goes away later does not change `/health`, since the processor goes on from memory. The replicas are not
+part of it either, since the gateway never waits for them.
 `feed_gateway_queue_length` shows a broker that falls behind before a packet is dropped,
 `feed_gateway_dropped_total` the packets lost after that and `feed_gateway_unroutable_total` a queue that is missing.
 
@@ -321,6 +322,10 @@ to start. While Redis is down, hangs or still loads its data, the packets wait i
 `WARN op=store_waiting` once and `op=store_ready` at the end of the wait. The wait has no time limit. A Redis that refuses
 the connection, for a wrong password or a database number it does not have, ends the process with status 1.
 
+The processor reads every record into memory before it takes the first packet, and logs `op=records_loaded` with the
+number of instruments. When Redis goes away in the middle, the processor waits again and reads everything from the
+beginning. A record it cannot decode is left out and counted in `WARN op=records_left_out`.
+
 After the start the processor works from memory and asks Redis only for an instrument it does not know, at most every
 5 s per instrument. It writes in the background, every 100 ms, and never waits for a write. Ctrl+C writes the rest before
 the process ends. After a `kill -9` the records can be up to 100 ms old. The first trade of an instrument may then report
@@ -328,10 +333,10 @@ a `prev_cum_volume` that is too low, or a side taken from an older book. The rec
 the trades that were handled and not yet published. Those come again with a `prev_cum_volume` that already includes them.
 
 When Redis goes down after the start, the processor goes on from memory, logs `WARN op=record_write_failed` once, and
-retries pending writes. It cannot look up an instrument that is not in memory then. The `35=X` packets of that instrument
-are dropped as `dropped.no_definition` until up to 5 s after Redis is back. If Redis comes back empty, the next book or
-trade packet for an instrument rebuilds both its definition and its day record. An instrument with no pending write and
-no new packets stays absent from Redis.
+retries pending writes. It has every instrument that was in Redis at its start or was defined since. An instrument that
+is not in memory cannot be looked up then, and its `35=X` packets are dropped as `dropped.no_definition` until up to 5 s
+after Redis is back. If Redis comes back empty, the next book or trade packet for an instrument rebuilds both its
+definition and its day record. An instrument with no pending write and no new packets stays absent from Redis.
 
 Run one processor per input queue. Two processors would split the packets of an instrument between them, and each would
 overwrite the records of the other.

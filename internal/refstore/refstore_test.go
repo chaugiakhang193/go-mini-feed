@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -251,9 +252,17 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &logged
 }
 
+// limited returns a context that ends a LoadAll which would try forever.
+func limited(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 // Every answer here describes a state that passes. The log has one line for
 // the start of the wait and one for its end.
-func TestWaitReadyOutlastsAServerThatIsNotReady(t *testing.T) {
+func TestLoadAllOutlastsAServerThatIsNotReady(t *testing.T) {
 	logged := captureLog(t)
 	server := miniredis.RunT(t)
 	answers := []string{
@@ -276,14 +285,17 @@ func TestWaitReadyOutlastsAServerThatIsNotReady(t *testing.T) {
 		return true
 	})
 
-	require.NoError(t, open(t, server.Addr()).WaitReady(t.Context()))
+	_, err := open(t, server.Addr()).LoadAll(limited(t))
+
+	require.NoError(t, err)
 
 	assert.Equal(t, 1, strings.Count(logged.String(), "WARN op=store_waiting addr="+server.Addr()))
 	assert.Equal(t, 1, strings.Count(logged.String(), "op=store_ready addr="+server.Addr()+" attempts=6 "))
-	assert.Equal(t, 2, strings.Count(logged.String(), "\n"), "lines in the log")
+	assert.Equal(t, 1, strings.Count(logged.String(), "op=records_loaded instruments=0 "))
+	assert.Equal(t, 3, strings.Count(logged.String(), "\n"), "lines in the log")
 }
 
-func TestWaitReadyEndsWhenRedisRefuses(t *testing.T) {
+func TestLoadAllEndsWhenRedisRefuses(t *testing.T) {
 	const password, wrongPassword = "right-s3cr3t", "wrong-s3cr3t"
 	tests := []struct {
 		name     string
@@ -310,10 +322,8 @@ func TestWaitReadyEndsWhenRedisRefuses(t *testing.T) {
 			tt.prepare(server)
 			s := Open(Config{Addr: server.Addr(), Password: tt.password, DefinitionDB: 1, DayDB: 2})
 			t.Cleanup(func() { _ = s.Close() })
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
 
-			err := s.WaitReady(ctx)
+			_, err := s.LoadAll(limited(t))
 
 			require.ErrorContains(t, err, "redis "+server.Addr()+": ")
 			assert.ErrorContains(t, err, tt.want)
@@ -323,12 +333,113 @@ func TestWaitReadyEndsWhenRedisRefuses(t *testing.T) {
 	}
 }
 
+// servePages answers SCAN with one page after the other. miniredis itself puts
+// all keys into one. before gets the index of the page, and the server drops
+// the connection when it returns false.
+func servePages(server *miniredis.Miniredis, pages [][]string, before func(page int) bool) {
+	server.Server().SetPreHook(func(c *miniserver.Peer, command string, args ...string) bool {
+		if command != "SCAN" {
+			return false
+		}
+		page, err := strconv.Atoi(args[0])
+		if err != nil || page >= len(pages) {
+			c.WriteError("ERR invalid cursor")
+			return true
+		}
+		if !before(page) {
+			c.Close()
+			return true
+		}
+		c.WriteLen(2)
+		c.WriteBulk(strconv.Itoa((page + 1) % len(pages)))
+		c.WriteLen(len(pages[page]))
+		for _, k := range pages[page] {
+			c.WriteBulk(k)
+		}
+		return true
+	})
+}
+
+func TestLoadAllReturnsWhatLoadDoes(t *testing.T) {
+	logged := captureLog(t)
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	keys := map[string]instrument.Key{}
+	for _, id := range []string{"FULL", "NODAY", "OLDDAY", "BADDAY", "BAD"} {
+		k := instrument.Key{SecurityID: id, Board: "MAIN"}
+		keys[id] = k
+		first.SaveDefinition(k, record(25000))
+		if id != "NODAY" {
+			first.SaveDay(k, record(25000))
+		}
+	}
+	require.NoError(t, first.Close())
+	today := instrument.Record{Definition: instrument.Definition{Symbol: "AAA", SentAt: sentAt.Add(24 * time.Hour)}}
+	second := open(t, server.Addr())
+	second.SaveDefinition(keys["OLDDAY"], today)
+	require.NoError(t, second.Close())
+	require.NoError(t, server.DB(2).Set("MAIN:BADDAY", "{"))
+	require.NoError(t, server.DB(1).Set("MAIN:BAD", "{"))
+	require.NoError(t, server.DB(1).Set("NOBOARD", "{}"))
+	server.DB(1).HSet("MAIN:HASH", "a", "b")
+	servePages(server, [][]string{{"MAIN:BAD", "MAIN:FULL"}, {}, {"MAIN:BADDAY", "MAIN:HASH", "MAIN:NODAY", "MAIN:OLDDAY", "NOBOARD"}},
+		func(int) bool { return true })
+	s := open(t, server.Addr())
+
+	records, err := s.LoadAll(limited(t))
+
+	require.NoError(t, err)
+	noDay := record(25000)
+	noDay.Day = instrument.Day{}
+	assert.Equal(t, map[instrument.Key]instrument.Record{
+		keys["FULL"]: record(25000), keys["NODAY"]: noDay, keys["OLDDAY"]: today,
+	}, records)
+	for _, k := range keys {
+		got, ok, _ := s.load(k)
+		want, found := records[k]
+		assert.Equal(t, found, ok, k.SecurityID)
+		assert.Equal(t, want, got, k.SecurityID)
+	}
+	assert.Contains(t, logged.String(), "WARN op=records_left_out count=4 first_err=decode MAIN:BAD from db 1: ")
+	assert.Contains(t, logged.String(), "op=records_loaded instruments=3 ")
+}
+
+// The connection breaks after the first page. The record of that page is gone
+// when Redis is back.
+func TestLoadAllStartsOverWhenRedisGoesAway(t *testing.T) {
+	logged := captureLog(t)
+	server := miniredis.RunT(t)
+	first := open(t, server.Addr())
+	gone, kept := instrument.Key{SecurityID: "A", Board: "MAIN"}, instrument.Key{SecurityID: "B", Board: "MAIN"}
+	first.SaveDefinition(gone, record(25000))
+	first.SaveDefinition(kept, record(25000))
+	require.NoError(t, first.Close())
+	broken := false
+	pages := [][]string{{"MAIN:A"}, {"MAIN:B"}}
+	servePages(server, pages, func(page int) bool {
+		if page == 0 || broken {
+			return true
+		}
+		broken = true
+		server.DB(1).Del("MAIN:A")
+		return false
+	})
+
+	records, err := open(t, server.Addr()).LoadAll(limited(t))
+
+	require.NoError(t, err)
+	assert.Contains(t, records, kept)
+	assert.NotContains(t, records, gone)
+	assert.Equal(t, 1, strings.Count(logged.String(), "WARN op=store_waiting "))
+	assert.Contains(t, logged.String(), "op=store_ready addr="+server.Addr()+" attempts=2 ")
+}
+
 // writerFunc is an io.Writer.
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
-func TestWaitReadyEndsWithTheContext(t *testing.T) {
+func TestLoadAllEndsWithTheContext(t *testing.T) {
 	listen := func(t *testing.T) net.Listener {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -338,7 +449,7 @@ func TestWaitReadyEndsWithTheContext(t *testing.T) {
 	tests := []struct {
 		name string
 		// hold returns the address of a server that is not ready and calls
-		// reached when WaitReady waits for it.
+		// reached when LoadAll waits for it.
 		hold func(t *testing.T, reached func()) (addr string)
 	}{
 		{"between two attempts", func(t *testing.T, reached func()) string {
@@ -364,6 +475,19 @@ func TestWaitReadyEndsWithTheContext(t *testing.T) {
 			}()
 			return listener.Addr().String()
 		}},
+		{"between two pages from a server that hangs", func(t *testing.T, reached func()) string {
+			server := miniredis.RunT(t)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			servePages(server, [][]string{{"MAIN:A"}, {"MAIN:B"}}, func(page int) bool {
+				if page == 1 {
+					reached()
+					<-release
+				}
+				return true
+			})
+			return server.Addr()
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -372,13 +496,16 @@ func TestWaitReadyEndsWithTheContext(t *testing.T) {
 			s := open(t, tt.hold(t, cancel))
 			result := make(chan error, 1)
 
-			go func() { result <- s.WaitReady(ctx) }()
+			go func() {
+				_, err := s.LoadAll(ctx)
+				result <- err
+			}()
 
 			select {
 			case err := <-result:
 				assert.Equal(t, context.Canceled, err)
 			case <-time.After(10 * time.Second):
-				require.FailNow(t, "WaitReady goes on after the end of ctx")
+				require.FailNow(t, "LoadAll goes on after the end of ctx")
 			}
 		})
 	}
