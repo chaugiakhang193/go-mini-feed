@@ -252,10 +252,11 @@ go run ./cmd/feed-sim -scenario one-tick
 `unix_time` comes from `time` and not from the clock of the consumer, which would be wrong for a feed that is played
 again. `-board main` binds a second queue, `LAB_demo_trades_main`, to one routing key. A durable queue keeps its old
 bindings, and a filter changed on the same queue would let the old boards through. A trade is acknowledged after the
-`PUBLISH`, and while Redis is down the trades wait in the queue. Redis
-[Pub/Sub](https://redis.io/docs/latest/develop/pubsub/) itself delivers at most once, to those who are subscribed at
-that moment, and does not separate the numbered databases. A queue without its consumer keeps filling up, so delete
-it after trying this.
+`PUBLISH`, and while Redis is down the trades wait in the queue. A Redis that stops answering for a while and then
+resumes can publish a trade twice on `match`. The consumer gives up on the `PUBLISH` and sends the trade again, and
+Redis also runs the first one when it resumes. Redis [Pub/Sub](https://redis.io/docs/latest/develop/pubsub/) itself
+delivers at most once, to those who are subscribed at that moment, and does not separate the numbered databases. A
+queue without its consumer keeps filling up, so delete it after trying this.
 
 The log of the processor counts the messages every 10 s and at the stop:
 
