@@ -314,6 +314,8 @@ func TestLoadAllEndsWhenRedisRefuses(t *testing.T) {
 				return true
 			})
 		}, "db 2: "},
+		{"a user without MGET", "", func(m *miniredis.Miniredis) { refuseMGet(m, 1) }, "read 1 records from db 1: NOPERM"},
+		{"a user without MGET on the day records", "", func(m *miniredis.Miniredis) { refuseMGet(m, 2) }, "read 1 records from db 2: NOPERM"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -331,6 +333,20 @@ func TestLoadAllEndsWhenRedisRefuses(t *testing.T) {
 			assert.NotContains(t, err.Error(), "s3cr3t")
 		})
 	}
+}
+
+// refuseMGet saves one definition and refuses the MGET with the number nth.
+// LoadAll reads the definitions with the first one and the days with the second.
+func refuseMGet(server *miniredis.Miniredis, nth int32) {
+	server.DB(1).Set("MAIN:AAA", "{}")
+	var calls atomic.Int32
+	server.Server().SetPreHook(func(c *miniserver.Peer, command string, _ ...string) bool {
+		if command != "MGET" || calls.Add(1) != nth {
+			return false
+		}
+		c.WriteError("NOPERM this user has no permissions to run the 'mget' command")
+		return true
+	})
 }
 
 // servePages answers SCAN with one page after the other. miniredis itself puts
