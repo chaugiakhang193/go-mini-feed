@@ -320,7 +320,8 @@ The definitions come once, before the market opens. A processor that starts late
 holds the definitions, `redis.stock_info_db` the last book and the totals of each instrument. The processor needs Redis
 to start. While Redis is down, hangs or still loads its data, the packets wait in the queue, and the log shows
 `WARN op=store_waiting` once and `op=store_ready` at the end of the wait. The wait has no time limit. A Redis that refuses
-the connection, for a wrong password or a database number it does not have, ends the process with status 1.
+the connection, for a wrong password or a database number it does not have, ends the process with status 1. So does a
+Redis user without the right to run `SCAN`, and one without `MGET` as soon as Redis holds a definition.
 
 The processor reads every record into memory before it takes the first packet, and logs `op=records_loaded` with the
 number of instruments. When Redis goes away in the middle, the processor waits again and reads everything from the
