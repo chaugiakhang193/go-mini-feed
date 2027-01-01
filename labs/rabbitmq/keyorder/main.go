@@ -56,6 +56,9 @@ func main() {
 	if err := cli.Parse(); err != nil {
 		log.Fatal(err)
 	}
+	if *prefetch < 1 || *prefetch > rmqlab.MaxPrefetch {
+		log.Fatalf("-prefetch must be 1 to %d, got %d", rmqlab.MaxPrefetch, *prefetch)
+	}
 
 	conn, err := rmqlab.Dial()
 	if err != nil {
@@ -70,8 +73,8 @@ func main() {
 		}
 		seed(conn, *n, *keys)
 	case "run":
-		if *lanes < 1 || *buffer < 0 || *prefetch < 1 {
-			log.Fatalf("-lanes and -prefetch must be at least 1, -buffer at least 0")
+		if *lanes < 1 || *buffer < 0 {
+			log.Fatalf("-lanes must be at least 1, -buffer at least 0")
 		}
 		run(conn, *mode, *lanes, *buffer, *prefetch, *idle)
 	case "audit":

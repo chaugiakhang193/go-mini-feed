@@ -35,10 +35,13 @@ const (
 func main() {
 	poison := flag.Int("poison", 10, "broken messages at the front of the queue")
 	goodCount := flag.Int("good", 1000, "messages behind them")
-	prefetch := flag.Int("prefetch", 10, "unacknowledged messages the consumer may hold")
+	prefetch := flag.Int("prefetch", 10, "unacknowledged messages the consumer may hold, 0 for no limit")
 	limit := flag.Duration("for", 3*time.Second, "longest time of one run")
 	if err := cli.Parse(); err != nil {
 		log.Fatal(err)
+	}
+	if *prefetch < 0 || *prefetch > rmqlab.MaxPrefetch {
+		log.Fatalf("-prefetch must be 0 to %d, got %d", rmqlab.MaxPrefetch, *prefetch)
 	}
 
 	conn, err := rmqlab.Dial()

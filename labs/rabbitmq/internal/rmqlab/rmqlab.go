@@ -19,6 +19,10 @@ import (
 // Vhost is the virtual host every lab runs in.
 const Vhost = "/lab"
 
+// MaxPrefetch is the largest prefetch count of basic.qos, a 16-bit field in
+// AMQP 0-9-1. amqp091-go v1.15.0 sends the lower 16 bits of a larger one.
+const MaxPrefetch = 65535
+
 // Dial opens a connection to Vhost with DialVhost.
 func Dial() (*amqp.Connection, error) {
 	return DialVhost(Vhost)
