@@ -9,6 +9,10 @@ services:
     volumes:
       - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
       - ./rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      # Both images declare their data directory as a volume. Without a name
+      # `docker compose down -v` misses the volume of a container that was
+      # created again after a change of this file.
+      - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
       # rabbitmq-diagnostics runs as root here and creates the Erlang cookie when
       # the file is missing. The broker runs as the user rabbitmq and exits when
@@ -27,8 +31,14 @@ services:
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6381:6379"
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
+
+volumes:
+  rabbitmq-data:
+  redis-data:
